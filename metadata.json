@@ -1,0 +1,6 @@
+{
+  "name": "SmartBill",
+  "description": "Business OS for retail billing, GST invoicing, POS, inventory, udhaar ledger, expenses, and analytics.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
