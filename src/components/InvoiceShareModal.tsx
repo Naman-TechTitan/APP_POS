@@ -143,6 +143,15 @@ export function InvoiceShareModal({
           customerName: invoice.customerName,
           invoiceNumber: invoice.invoiceNumber,
           totalFormatted: formatINR(invoice.total, 2),
+          orderType: invoice.orderType,
+          tableNumber: invoice.tableNumber,
+          items: (invoice.items ?? []).map((it) => ({
+            name: it.name,
+            qty: it.qty,
+            price: it.price,
+            lineTotal: it.lineTotal ?? it.price * it.qty * (1 - (it.discountPct || 0) / 100),
+          })),
+          invoiceUrl: prep.invoiceViewUrl || '',
         });
         setMessage(friendlyDefault || prep.defaultMessage || '');
       } catch {

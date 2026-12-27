@@ -1,5 +1,6 @@
 import type { IndustryKey } from './industries.ts';
 import type { NavSection, OrderType } from '../types.ts';
+import { getTemplateColumns } from './industrySchemas.ts';
 
 export type BusinessTypeKey =
   | 'restaurant'
@@ -385,8 +386,18 @@ export const STOCK_MAINTENANCE_EXCEL_HEADERS = [
   'Branch',
 ] as const;
 
-export function getExcelTemplateHeaders(inventoryEnabled: boolean): string[] {
-  return inventoryEnabled ? [...STOCK_MAINTENANCE_EXCEL_HEADERS] : [...BILLING_ONLY_EXCEL_HEADERS];
+export function getExcelTemplateHeaders(
+  inventoryEnabled: boolean,
+  businessType?: string | null
+): string[] {
+  return getTemplateColumns(businessType, inventoryEnabled).map((c) => c.header);
+}
+
+export interface FriendlyShareItemLine {
+  name: string;
+  qty: number;
+  price: number;
+  lineTotal?: number;
 }
 
 export function buildFriendlyShareMessage(params: {
@@ -395,22 +406,62 @@ export function buildFriendlyShareMessage(params: {
   customerName?: string | null;
   invoiceNumber: string;
   totalFormatted: string;
+  orderType?: string | null;
+  tableNumber?: string | null;
+  items?: FriendlyShareItemLine[];
+  invoiceUrl?: string | null;
 }): string {
   const name = (params.customerName || '').trim();
-  const greeting = name && name.toLowerCase() !== 'walk-in customer' ? `Hello ${name},` : 'Hello,';
+  const isWalkIn = !name || name.toLowerCase() === 'walk-in customer' || name.toLowerCase() === 'walk-in';
+  const greeting = isWalkIn ? 'Hello,' : `Hello ${name},`;
   const biz = params.businessName || 'our store';
+  const isFood = params.businessType === 'restaurant' || params.businessType === 'bakery';
 
-  if (params.businessType === 'restaurant') {
-    return `${greeting} thank you for visiting ${biz}! Your bill amount is ${params.totalFormatted}. Invoice No: ${params.invoiceNumber}. Thank you for your order!`;
+  const formatLineAmt = (amt: number) => `₹${amt.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  const itemLines = Array.isArray(params.items)
+    ? params.items
+        .filter((it) => it && it.name && Number(it.qty) > 0)
+        .map((it) => {
+          const lineAmt = Number.isFinite(it.lineTotal) ? Number(it.lineTotal) : Number(it.price) * Number(it.qty);
+          return `${it.name} x ${it.qty} — ${formatLineAmt(lineAmt)}`;
+        })
+    : [];
+
+  if (isFood) {
+    const intro =
+      params.businessType === 'bakery'
+        ? `${greeting} thank you for ordering from ${biz}!`
+        : `${greeting} thank you for visiting ${biz}!`;
+    const parts = [intro, '', `Invoice No: ${params.invoiceNumber}`];
+    if (params.orderType) {
+      parts.push(`Order Type: ${params.orderType}${params.tableNumber ? ` (Table ${params.tableNumber})` : ''}`);
+    }
+    if (itemLines.length > 0) {
+      parts.push('', 'Ordered Items:', ...itemLines);
+    }
+    parts.push('', `Total Amount: ${params.totalFormatted}`);
+    if (params.invoiceUrl) {
+      parts.push(`View Bill: ${params.invoiceUrl}`);
+    }
+    parts.push('', params.businessType === 'bakery' ? 'We hope you enjoy your treats!' : 'Thank you for your order!');
+    return parts.join('\n');
   }
-  if (params.businessType === 'bakery') {
-    return `${greeting} thank you for ordering from ${biz}! Your bill amount is ${params.totalFormatted}. Invoice No: ${params.invoiceNumber}. We hope you enjoy your treats!`;
-  }
+
+  const lines: string[] = [];
   if (params.businessType === 'gift_shop') {
-    return `${greeting} thank you for shopping at ${biz}! Your bill amount is ${params.totalFormatted}. Invoice No: ${params.invoiceNumber}. Thank you for choosing us!`;
+    lines.push(`${greeting} thank you for shopping at ${biz}!`);
+  } else if (params.businessType === 'ecommerce') {
+    lines.push(`${greeting} thank you for your order with ${biz}!`);
+  } else {
+    lines.push(`${greeting} thank you for shopping with ${biz}!`);
   }
-  if (params.businessType === 'ecommerce') {
-    return `${greeting} thank you for your order with ${biz}! Order total: ${params.totalFormatted}. Invoice No: ${params.invoiceNumber}.`;
+  lines.push(`Invoice No: ${params.invoiceNumber}`);
+  if (itemLines.length > 0 && itemLines.length <= 12) {
+    lines.push('', 'Items:', ...itemLines);
   }
-  return `${greeting} thank you for shopping with ${biz}! Your bill amount is ${params.totalFormatted}. Invoice No: ${params.invoiceNumber}.`;
+  lines.push(`Bill Amount: ${params.totalFormatted}`);
+  if (params.invoiceUrl) {
+    lines.push(`View Invoice: ${params.invoiceUrl}`);
+  }
+  return lines.join('\n');
 }

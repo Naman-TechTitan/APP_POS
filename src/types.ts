@@ -257,7 +257,8 @@ export interface InvoiceItem {
   variantId?: number | null;
   variantLabel?: string;
   batchNumber?: string;
-  modifiersJson?: Array<{ name: string; optionLabel: string; priceDelta: number }>;
+  modifiersJson?: Array<{ name: string; optionLabel?: string; option?: string; priceDelta?: number; price?: number }>;
+  customAddOns?: Array<{ name: string; price: number }>;
   modifierOptionIds?: number[];
 }
 
@@ -606,6 +607,7 @@ export interface OfflineBillItem {
     variantId?: number | null;
     batchNumber?: string;
     modifierOptionIds?: number[];
+    customAddOns?: Array<{ name: string; price: number }>;
     name: string;
     qty: number;
     weightQty?: number;

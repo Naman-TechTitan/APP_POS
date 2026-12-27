@@ -6,6 +6,7 @@ import {
   branches,
   businesses,
   businessIndustries,
+  businessSettings,
   inventory,
   menuModifierOptions,
   menuModifiers,
@@ -29,6 +30,8 @@ import {
   mergeIndustryCapabilities,
   type IndustryKey,
 } from '../config/industries.ts';
+import { getIndustryExcelSchema, getTemplateFilename } from '../config/industrySchemas.ts';
+import { getBusinessTypeDefinition } from '../config/businessConfig.ts';
 import { canAccessBranch, requireRoles, type AuthRequest } from '../middleware/auth.ts';
 import {
   allocateProductCodeBatch,
@@ -1107,33 +1110,51 @@ industryRouter.post('/import/analyze', requireRoles(MANAGER_ROLES), async (req: 
 
   const { headers, sampleRows } = parsed.data;
   const headerText = headers.join(' ').toLowerCase();
+  const bizId = req.authCtx!.businessId!;
 
-  // Score industry templates based on real header hints (never guesses blindly)
-  let bestIndustry: IndustryKey = 'general_retail';
-  let bestScore = 0;
-  for (const tpl of INDUSTRY_TEMPLATES) {
-    if (tpl.key === 'custom') continue;
-    let score = 0;
-    for (const hint of tpl.headerHints) {
-      if (headerText.includes(hint)) score += hint.length > 4 ? 2 : 1;
-    }
-    if (score > bestScore) {
-      bestScore = score;
-      bestIndustry = tpl.key;
+  // Read saved business_type & inventory_enabled from PostgreSQL as the primary source of truth
+  const [sett] = await db
+    .select({ businessType: businessSettings.businessType, inventoryEnabled: businessSettings.inventoryEnabled })
+    .from(businessSettings)
+    .where(eq(businessSettings.businessId, bizId))
+    .limit(1);
+
+  const savedBizType = sett?.businessType || 'general_retail';
+  const savedInvEnabled = sett?.inventoryEnabled === true;
+  const savedBizDef = getBusinessTypeDefinition(savedBizType);
+  const excelSchema = getIndustryExcelSchema(savedBizType);
+  const disallowed = new Set(excelSchema.disallowedAutoFields ?? []);
+
+  // Score industry templates based on real header hints, defaulting to the business's saved industryKey
+  let bestIndustry: IndustryKey = savedBizDef.industryKey;
+  let bestScore = savedBizType !== 'general_retail' ? 10 : 0;
+  if (savedBizType === 'general_retail') {
+    for (const tpl of INDUSTRY_TEMPLATES) {
+      if (tpl.key === 'custom') continue;
+      let score = 0;
+      for (const hint of tpl.headerHints) {
+        if (headerText.includes(hint)) score += hint.length > 4 ? 2 : 1;
+      }
+      if (score > bestScore) {
+        bestScore = score;
+        bestIndustry = tpl.key;
+      }
     }
   }
 
   const suggestedMappings = headers.map((header) => {
     const match = matchHeaderToField(header);
+    const blockedField = match && disallowed.has(match.field as 'size' | 'color' | 'brand' | 'fabric' | 'designNo');
+    const finalMatch = blockedField ? null : match;
     const samples = sampleRows
       .map((r) => (r[header] !== undefined && r[header] !== null ? String(r[header]).trim() : ''))
       .filter(Boolean)
       .slice(0, 3);
     return {
       header,
-      suggestedField: match ? match.field : `custom:${slugifyKey(header)}`,
-      isCustomField: !match,
-      confidence: match ? match.confidence : 0,
+      suggestedField: finalMatch ? finalMatch.field : `custom:${slugifyKey(header)}`,
+      isCustomField: !finalMatch,
+      confidence: finalMatch ? finalMatch.confidence : 0,
       samples,
     };
   });
@@ -1146,12 +1167,18 @@ industryRouter.post('/import/analyze', requireRoles(MANAGER_ROLES), async (req: 
 
   res.json({
     detectedIndustry: bestIndustry,
-    detectedIndustryLabel: getIndustryTemplate(bestIndustry).label,
+    detectedIndustryLabel: excelSchema.templateLabel,
+    businessType: savedBizType,
+    inventoryEnabled: savedInvEnabled,
+    templateLabel: excelSchema.templateLabel,
+    templateFilename: getTemplateFilename(savedBizType, savedInvEnabled),
     confidence: bestScore >= 4 ? 'high' : bestScore >= 2 ? 'medium' : 'low',
     suggestedMappings,
     detectedCategories,
     unknownColumns: suggestedMappings.filter((m) => m.isCustomField).map((m) => m.header),
-    availableFields: STANDARD_FIELD_ALIASES.map((a) => ({ field: a.field, label: a.label })),
+    availableFields: STANDARD_FIELD_ALIASES.filter(
+      (a) => !disallowed.has(a.field as 'size' | 'color' | 'brand' | 'fabric' | 'designNo')
+    ).map((a) => ({ field: a.field, label: a.label })),
   });
 });
 

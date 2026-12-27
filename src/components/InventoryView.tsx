@@ -48,6 +48,16 @@ import {
 } from './ui/Primitives';
 import { SmartImportModal } from './SmartImportModal';
 import { BatchesExpiryPanel, VariantsQuickPanel } from './IndustryCatalogPanels';
+import {
+  formatAddOnsString,
+  getIndustryExcelSchema,
+  getTemplateFilename,
+  isFoodServiceType,
+  isRestaurantType,
+  normalizeAvailability,
+  normalizeItemType,
+  parseAddOnsString,
+} from '../config/industrySchemas';
 
 export interface ProductDeleteReport {
   ok: boolean;
@@ -96,14 +106,29 @@ const EMPTY_FORM = {
   barcode: '',
   hsnCode: '',
   name: '',
-  category: 'Staples & Groceries',
+  category: 'General',
+  subCategory: '',
   price: 100,
   mrp: 0,
-  cost: 75,
+  cost: 0,
   gstRate: 5,
   stock: 0,
   reorderLevel: 10,
-  unit: 'Pack',
+  unit: 'pcs',
+  description: '',
+  designNo: '',
+  size: '',
+  color: '',
+  fabric: '',
+  itemType: 'Veg' as 'Veg' | 'Non-Veg' | 'Egg' | 'Other',
+  portionSize: '',
+  prepNotes: '',
+  addOnsText: '',
+  availability: 'Available' as 'Available' | 'Unavailable',
+  flavour: '',
+  weightSize: '',
+  batchNumber: '',
+  expiryDate: '',
   imageUrl: '',
   qrPayloadType: 'sku' as 'sku' | 'url' | 'json',
   qrCustomNote: '',
@@ -132,23 +157,36 @@ export function InventoryView({
   onRefresh,
 }: InventoryViewProps) {
   const isBillingOnly = !inventoryEnabled;
-  const isRestaurantLike = businessType === 'restaurant' || businessType === 'bakery';
-  const catalogTitle = isBillingOnly
-    ? isRestaurantLike
-      ? 'Menu / Items'
-      : 'Products & Services'
-    : isRestaurantLike
-    ? 'Menu & Stock'
-    : 'Inventory & Stock';
-  const catalogSubtitle = isBillingOnly
-    ? 'Manage items, prices, auto-generated PIDs, descriptions & Excel imports — no stock tracking required.'
-    : 'Manage auto-generated PIDs, optional SKUs, pricing, QR codes & bulk Excel imports.';
+  const isRestaurant = isRestaurantType(businessType);
+  const isBakery = businessType === 'bakery';
+  const isClothing = businessType === 'clothing';
+  const isGiftShop = businessType === 'gift_shop';
+  const isGrocery = businessType === 'grocery';
+  const isRestaurantLike = isFoodServiceType(businessType);
+  const schema = useMemo(() => getIndustryExcelSchema(businessType), [businessType]);
+  const templateFilename = useMemo(
+    () => getTemplateFilename(businessType, inventoryEnabled),
+    [businessType, inventoryEnabled]
+  );
+
+  const catalogTitle = isBillingOnly ? schema.catalogTitleBillingOnly : schema.catalogTitleStock;
+  const catalogSubtitle = isBillingOnly ? schema.catalogSubtitleBillingOnly : schema.catalogSubtitleStock;
+
+  const makeDefaultForm = () => ({
+    ...EMPTY_FORM,
+    category: schema.suggestedCategories[0] || 'General',
+    unit: isRestaurant ? 'Plate' : isBakery ? 'pcs' : businessType === 'wholesale' ? 'box' : 'pcs',
+  });
+
   const [tab, setTab] = useState<'catalog' | 'variants' | 'batches' | 'ledger'>('catalog');
   const [showSmartImport, setShowSmartImport] = useState(false);
   const [industryCaps, setIndustryCaps] = useState<{
     supportsVariants: boolean;
     supportsBatches: boolean;
-  }>({ supportsVariants: true, supportsBatches: false });
+  }>({
+    supportsVariants: !isRestaurantLike && (isClothing || businessType === 'ecommerce'),
+    supportsBatches: Boolean(inventoryEnabled && isGrocery),
+  });
 
   useEffect(() => {
     let active = true;
@@ -161,8 +199,12 @@ export function InventoryView({
         const hasVariantProds = products.some((p) => p.hasVariants);
         const hasBatchProds = products.some((p) => p.trackBatches);
         setIndustryCaps({
-          supportsVariants: Boolean(caps.supportsVariants || hasVariantProds),
-          supportsBatches: Boolean(caps.supportsBatches || caps.supportsExpiry || hasBatchProds),
+          supportsVariants: isRestaurantLike
+            ? hasVariantProds
+            : Boolean(caps.supportsVariants || hasVariantProds),
+          supportsBatches: inventoryEnabled
+            ? Boolean(caps.supportsBatches || caps.supportsExpiry || hasBatchProds)
+            : false,
         });
       } catch {
         // keep safe defaults
@@ -171,10 +213,11 @@ export function InventoryView({
     return () => {
       active = false;
     };
-  }, [products.length]);
+  }, [products.length, isRestaurantLike, inventoryEnabled]);
 
   const [query, setQuery] = useState('');
   const [stockFilter, setStockFilter] = useState<'all' | 'low' | 'out'>('all');
+  const [availFilter, setAvailFilter] = useState<'all' | 'Available' | 'Unavailable'>('all');
   const [sortBy, setSortBy] = useState<'name' | 'price' | 'stock' | 'pid' | 'sku'>('name');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [page, setPage] = useState(1);
@@ -261,20 +304,29 @@ export function InventoryView({
   const filtered = useMemo(() => {
     const q = query.trim().toLowerCase();
     const list = products.filter((p) => {
+      const attrs = (p.attributesJson ?? {}) as Record<string, unknown>;
       const qMatch =
         !q ||
         p.name.toLowerCase().includes(q) ||
         (p.productCode || '').toLowerCase().includes(q) ||
         (p.sku || '').toLowerCase().includes(q) ||
         p.category.toLowerCase().includes(q) ||
+        String(attrs.subCategory ?? '').toLowerCase().includes(q) ||
+        String(attrs.designNo ?? '').toLowerCase().includes(q) ||
+        String(attrs.flavour ?? '').toLowerCase().includes(q) ||
+        (p.color || '').toLowerCase().includes(q) ||
+        (p.size || '').toLowerCase().includes(q) ||
         p.hsnCode.toLowerCase().includes(q);
-      const sMatch =
-        stockFilter === 'all'
-          ? true
-          : stockFilter === 'out'
-          ? p.stock === 0
-          : p.stock > 0 && p.stock <= p.reorderLevel;
-      return qMatch && sMatch;
+      const sMatch = !inventoryEnabled
+        ? true
+        : stockFilter === 'all'
+        ? true
+        : stockFilter === 'out'
+        ? p.stock === 0
+        : p.stock > 0 && p.stock <= p.reorderLevel;
+      const itemAvail = normalizeAvailability(attrs.availability);
+      const aMatch = !isRestaurant || availFilter === 'all' ? true : itemAvail === availFilter;
+      return qMatch && sMatch && aMatch;
     });
     list.sort((a, b) => {
       let cmp = 0;
@@ -286,7 +338,7 @@ export function InventoryView({
       return sortDir === 'asc' ? cmp : -cmp;
     });
     return list;
-  }, [products, query, stockFilter, sortBy, sortDir]);
+  }, [products, query, stockFilter, availFilter, sortBy, sortDir, inventoryEnabled, isRestaurant]);
 
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const safePage = Math.min(page, totalPages);
@@ -311,22 +363,38 @@ export function InventoryView({
 
   const openEdit = (p: Product) => {
     const meta = getProductMedia(p.id);
+    const attrs = (p.attributesJson ?? {}) as Record<string, unknown>;
     setFormError(null);
     setEditTarget(p);
     setForm({
-      sku: p.sku,
+      sku: p.sku || '',
       barcode: p.barcode ?? '',
-      hsnCode: p.hsnCode,
+      hsnCode: p.hsnCode || '',
       name: p.name,
-      category: p.category,
+      category: p.category || schema.suggestedCategories[0] || 'General',
+      subCategory: String(attrs.subCategory ?? ''),
       price: p.price,
       mrp: p.mrp ?? p.price,
-      cost: p.cost,
-      gstRate: p.gstRate,
+      cost: p.cost ?? 0,
+      gstRate: p.gstRate ?? 5,
       stock: p.stock,
-      reorderLevel: p.reorderLevel,
-      unit: p.unit,
-      imageUrl: meta.imageUrl ?? '',
+      reorderLevel: p.reorderLevel ?? 10,
+      unit: p.unit || (isRestaurant ? 'Plate' : 'pcs'),
+      description: p.description || '',
+      designNo: String(attrs.designNo ?? ''),
+      size: p.size || '',
+      color: p.color || '',
+      fabric: String(attrs.fabric ?? p.fabric ?? ''),
+      itemType: normalizeItemType(attrs.itemType),
+      portionSize: String(attrs.portionSize ?? ''),
+      prepNotes: String(attrs.prepNotes ?? ''),
+      addOnsText: formatAddOnsString(attrs.addOns),
+      availability: normalizeAvailability(attrs.availability),
+      flavour: String(attrs.flavour ?? ''),
+      weightSize: String(attrs.weightSize ?? ''),
+      batchNumber: String(attrs.batchNumber ?? ''),
+      expiryDate: String(attrs.expiryDate ?? ''),
+      imageUrl: meta.imageUrl ?? p.imageUrl ?? '',
       qrPayloadType: meta.qrPayloadType ?? 'sku',
       qrCustomNote: meta.qrCustomNote ?? '',
     });
@@ -361,19 +429,87 @@ export function InventoryView({
     setFormError(null);
     setSubmitting(true);
     try {
+      const mergedAttrs: Record<string, unknown> = {
+        ...((editTarget?.attributesJson as Record<string, unknown> | undefined) ?? {}),
+      };
+      if (isRestaurant) {
+        if (form.subCategory.trim()) mergedAttrs.subCategory = form.subCategory.trim();
+        else delete mergedAttrs.subCategory;
+        mergedAttrs.itemType = form.itemType;
+        if (form.portionSize.trim()) mergedAttrs.portionSize = form.portionSize.trim();
+        else delete mergedAttrs.portionSize;
+        if (form.prepNotes.trim()) mergedAttrs.prepNotes = form.prepNotes.trim();
+        else delete mergedAttrs.prepNotes;
+        const parsedAddOns = parseAddOnsString(form.addOnsText);
+        if (parsedAddOns.length > 0) mergedAttrs.addOns = parsedAddOns;
+        else delete mergedAttrs.addOns;
+        mergedAttrs.availability = form.availability;
+      } else if (isBakery) {
+        if (form.flavour.trim()) mergedAttrs.flavour = form.flavour.trim();
+        else delete mergedAttrs.flavour;
+        if (form.weightSize.trim()) mergedAttrs.weightSize = form.weightSize.trim();
+        else delete mergedAttrs.weightSize;
+        mergedAttrs.itemType = form.itemType;
+        mergedAttrs.availability = form.availability;
+      } else if (isClothing) {
+        if (form.designNo.trim()) mergedAttrs.designNo = form.designNo.trim();
+        else delete mergedAttrs.designNo;
+        if (form.fabric.trim()) mergedAttrs.fabric = form.fabric.trim();
+        else delete mergedAttrs.fabric;
+      } else if (isGiftShop) {
+        if (form.designNo.trim()) mergedAttrs.designNo = form.designNo.trim();
+        else delete mergedAttrs.designNo;
+      } else if (isGrocery) {
+        if (form.batchNumber.trim()) mergedAttrs.batchNumber = form.batchNumber.trim();
+        else delete mergedAttrs.batchNumber;
+        if (form.expiryDate.trim()) mergedAttrs.expiryDate = form.expiryDate.trim();
+        else delete mergedAttrs.expiryDate;
+      }
+
+      const payload: Omit<Product, 'id' | 'productCode' | 'soldToday' | 'revenueToday'> = {
+        sku: form.sku.trim().toUpperCase(),
+        barcode: form.barcode.trim(),
+        hsnCode: form.hsnCode.trim(),
+        name: form.name.trim(),
+        category: form.category.trim() || schema.suggestedCategories[0] || 'General',
+        price: Number(form.price) || 0,
+        mrp: Number(form.mrp) > 0 ? Number(form.mrp) : Number(form.price) || 0,
+        cost: Number(form.cost) || 0,
+        gstRate: Number(form.gstRate) || 0,
+        stock: inventoryEnabled ? Math.max(0, Math.floor(Number(form.stock) || 0)) : 0,
+        reorderLevel: inventoryEnabled ? Math.max(0, Math.floor(Number(form.reorderLevel) || 0)) : 0,
+        unit: form.unit.trim() || (isRestaurant ? 'Plate' : 'pcs'),
+        description: form.description.trim(),
+        size: isRestaurantLike ? '' : form.size.trim(),
+        color: isRestaurantLike ? '' : form.color.trim(),
+        fabric: isClothing ? form.fabric.trim() : '',
+        industryKey: businessType || 'general_retail',
+        isMenuItem: isRestaurantLike,
+        attributesJson: mergedAttrs,
+        imageUrl: form.imageUrl.trim() || undefined,
+      };
+
       if (editTarget) {
         await onUpdateProduct(editTarget.id, {
-          name: form.name.trim(),
-          sku: form.sku.trim().toUpperCase(),
-          barcode: form.barcode.trim(),
-          hsnCode: form.hsnCode.trim(),
-          category: form.category.trim() || 'General',
-          price: Number(form.price) || 0,
-          mrp: Number(form.mrp) > 0 ? Number(form.mrp) : Number(form.price) || 0,
-          cost: Number(form.cost) || 0,
-          gstRate: Number(form.gstRate) || 0,
-          reorderLevel: Number(form.reorderLevel) || 0,
-          unit: form.unit.trim() || 'Unit',
+          name: payload.name,
+          sku: payload.sku,
+          barcode: payload.barcode,
+          hsnCode: payload.hsnCode,
+          category: payload.category,
+          price: payload.price,
+          mrp: payload.mrp,
+          cost: payload.cost,
+          gstRate: payload.gstRate,
+          reorderLevel: payload.reorderLevel,
+          unit: payload.unit,
+          description: payload.description,
+          size: payload.size,
+          color: payload.color,
+          fabric: payload.fabric,
+          industryKey: payload.industryKey,
+          isMenuItem: payload.isMenuItem,
+          attributesJson: payload.attributesJson,
+          imageUrl: payload.imageUrl,
         });
         saveProductMedia(editTarget.id, {
           imageUrl: form.imageUrl.trim() || undefined,
@@ -383,25 +519,12 @@ export function InventoryView({
         setMediaVersion((v) => v + 1);
         setEditTarget(null);
       } else {
-        await onAddProduct({
-          sku: form.sku.trim().toUpperCase(),
-          barcode: form.barcode.trim(),
-          hsnCode: form.hsnCode.trim(),
-          name: form.name.trim(),
-          category: form.category.trim() || 'General',
-          price: Number(form.price) || 0,
-          mrp: Number(form.mrp) > 0 ? Number(form.mrp) : Number(form.price) || 0,
-          cost: Number(form.cost) || 0,
-          gstRate: Number(form.gstRate) || 0,
-          stock: Math.max(0, Math.floor(Number(form.stock) || 0)),
-          reorderLevel: Math.max(0, Math.floor(Number(form.reorderLevel) || 0)),
-          unit: form.unit.trim() || 'Unit',
-        });
+        await onAddProduct(payload);
         setShowAdd(false);
       }
-      setForm(EMPTY_FORM);
+      setForm(makeDefaultForm());
     } catch (err) {
-      setFormError(err instanceof Error ? err.message : 'Failed to save product.');
+      setFormError(err instanceof Error ? err.message : `Failed to save ${schema.itemNounSingular.toLowerCase()}.`);
     } finally {
       setSubmitting(false);
     }
@@ -455,6 +578,8 @@ export function InventoryView({
         existingPidMeta,
         existingSkus,
         nextProductSeq: liveSeq,
+        businessType,
+        inventoryEnabled,
       });
       setImportRows(rows);
       setImportErrors(errors);
@@ -563,7 +688,7 @@ export function InventoryView({
           <>
             <button
               type="button"
-              onClick={() => exportInventoryExcel(products, { inventoryEnabled })}
+              onClick={() => exportInventoryExcel(products, { businessType, inventoryEnabled })}
               disabled={products.length === 0}
               className="inline-flex items-center gap-1.5 h-8 px-2.5 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-xs font-medium text-slate-700 dark:text-slate-200 hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer disabled:opacity-45 whitespace-nowrap shrink-0"
             >
@@ -624,14 +749,14 @@ export function InventoryView({
                   onClick={() => {
                     setFormError(null);
                     setEditTarget(null);
-                    setForm(EMPTY_FORM);
+                    setForm(makeDefaultForm());
                     void refreshNextPid();
                     setShowAdd(true);
                   }}
                   className="inline-flex items-center gap-1.5 h-8 px-3 rounded-lg bg-[#0F172A] dark:bg-blue-600 text-white text-xs font-semibold hover:bg-slate-800 dark:hover:bg-blue-500 cursor-pointer whitespace-nowrap shrink-0"
                 >
                   <Plus className="w-3.5 h-3.5" />
-                  Add Product
+                  {schema.addItemLabel}
                 </button>
               </>
             )}
@@ -793,33 +918,55 @@ export function InventoryView({
                   setQuery(e.target.value);
                   setPage(1);
                 }}
-                placeholder="Search PID, product, SKU, HSN..."
+                placeholder={schema.searchPlaceholder}
                 className="w-full h-8 pl-8 pr-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-[#111827] text-xs focus:outline-none focus:border-blue-500"
               />
             </div>
-            <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
-              {[
-                { id: 'all' as const, label: 'All' },
-                { id: 'low' as const, label: 'Low' },
-                { id: 'out' as const, label: 'Out' },
-              ].map((f) => (
-                <button
-                  key={f.id}
-                  type="button"
-                  onClick={() => {
-                    setStockFilter(f.id);
-                    setPage(1);
-                  }}
-                  className={`h-7 px-2 rounded-md text-xs font-medium cursor-pointer transition-colors ${
-                    stockFilter === f.id
-                      ? 'bg-[#0F172A] dark:bg-blue-600 text-white'
-                      : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
-                  }`}
-                >
-                  {f.label}
-                </button>
-              ))}
-            </div>
+            {isRestaurant ? (
+              <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+                {(['all', 'Available', 'Unavailable'] as const).map((f) => (
+                  <button
+                    key={f}
+                    type="button"
+                    onClick={() => {
+                      setAvailFilter(f);
+                      setPage(1);
+                    }}
+                    className={`h-7 px-2 rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                      availFilter === f
+                        ? 'bg-[#0F172A] dark:bg-blue-600 text-white'
+                        : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {f === 'all' ? 'All' : f}
+                  </button>
+                ))}
+              </div>
+            ) : inventoryEnabled ? (
+              <div className="inline-flex items-center gap-0.5 p-0.5 rounded-lg bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800">
+                {[
+                  { id: 'all' as const, label: 'All' },
+                  { id: 'low' as const, label: 'Low' },
+                  { id: 'out' as const, label: 'Out' },
+                ].map((f) => (
+                  <button
+                    key={f.id}
+                    type="button"
+                    onClick={() => {
+                      setStockFilter(f.id);
+                      setPage(1);
+                    }}
+                    className={`h-7 px-2 rounded-md text-xs font-medium cursor-pointer transition-colors ${
+                      stockFilter === f.id
+                        ? 'bg-[#0F172A] dark:bg-blue-600 text-white'
+                        : 'text-slate-500 dark:text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800'
+                    }`}
+                  >
+                    {f.label}
+                  </button>
+                ))}
+              </div>
+            ) : null}
           </div>
         )}
       </div>
@@ -953,7 +1100,7 @@ export function InventoryView({
                           onClick={() => toggleSort('name')}
                           className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer"
                         >
-                          Product Name <ArrowUpDown className="w-3 h-3" />
+                          {isRestaurantLike ? 'Item Name' : 'Product Name'} <ArrowUpDown className="w-3 h-3" />
                         </button>
                       </th>
                       <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">
@@ -965,22 +1112,86 @@ export function InventoryView({
                           PID <ArrowUpDown className="w-3 h-3" />
                         </button>
                       </th>
-                      <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                        SKU (opt.)
-                      </th>
-                      <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">Category</th>
-                      <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
-                        MRP
-                      </th>
-                      <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
-                        <button
-                          type="button"
-                          onClick={() => toggleSort('price')}
-                          className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ml-auto"
-                        >
-                          Selling Price <ArrowUpDown className="w-3 h-3" />
-                        </button>
-                      </th>
+                      {isRestaurant ? (
+                        <>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">Category</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Portion</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => toggleSort('price')}
+                              className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ml-auto"
+                            >
+                              Selling Price <ArrowUpDown className="w-3 h-3" />
+                            </button>
+                          </th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Availability</th>
+                        </>
+                      ) : isBakery ? (
+                        <>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">Category</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">Flavour</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Weight/Size</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => toggleSort('price')}
+                              className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ml-auto"
+                            >
+                              Price <ArrowUpDown className="w-3 h-3" />
+                            </button>
+                          </th>
+                        </>
+                      ) : isClothing ? (
+                        <>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Design No.</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">Category</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Size / Colour</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Fabric</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => toggleSort('price')}
+                              className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ml-auto"
+                            >
+                              Price <ArrowUpDown className="w-3 h-3" />
+                            </button>
+                          </th>
+                        </>
+                      ) : isGiftShop ? (
+                        <>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">Category</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">Design / Colour</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => toggleSort('price')}
+                              className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ml-auto"
+                            >
+                              Price <ArrowUpDown className="w-3 h-3" />
+                            </button>
+                          </th>
+                        </>
+                      ) : (
+                        <>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                            SKU (opt.)
+                          </th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400">Category</th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
+                            MRP
+                          </th>
+                          <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 text-right whitespace-nowrap">
+                            <button
+                              type="button"
+                              onClick={() => toggleSort('price')}
+                              className="inline-flex items-center gap-1 hover:text-slate-900 dark:hover:text-white cursor-pointer ml-auto"
+                            >
+                              Selling Price <ArrowUpDown className="w-3 h-3" />
+                            </button>
+                          </th>
+                        </>
+                      )}
                       {inventoryEnabled && (
                         <th className="px-2.5 py-2 text-[11px] font-medium text-slate-500 dark:text-slate-400 text-center">
                           <button
@@ -1010,10 +1221,32 @@ export function InventoryView({
                       const status =
                         p.stock === 0 ? 'Out of Stock' : p.stock <= p.reorderLevel ? 'Low Stock' : 'Healthy';
                       const meta = mediaMap[String(p.id)];
+                      const attrs = (p.attributesJson ?? {}) as Record<string, unknown>;
+                      const itemTypeVal = normalizeItemType(attrs.itemType);
+                      const availVal = normalizeAvailability(attrs.availability);
+                      const addOnsList = parseAddOnsString(attrs.addOns);
+                      const dietDotClass =
+                        itemTypeVal === 'Non-Veg'
+                          ? 'border-red-600 bg-red-600'
+                          : itemTypeVal === 'Egg'
+                          ? 'border-amber-500 bg-amber-500'
+                          : itemTypeVal === 'Other'
+                          ? 'border-slate-400 bg-slate-400'
+                          : 'border-emerald-600 bg-emerald-600';
+                      const dietBorderClass =
+                        itemTypeVal === 'Non-Veg'
+                          ? 'border-red-600'
+                          : itemTypeVal === 'Egg'
+                          ? 'border-amber-500'
+                          : itemTypeVal === 'Other'
+                          ? 'border-slate-400'
+                          : 'border-emerald-600';
                       return (
                         <tr
                           key={p.id}
-                          className="hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors"
+                          className={`hover:bg-slate-50 dark:hover:bg-slate-800/40 transition-colors ${
+                            isRestaurant && availVal === 'Unavailable' ? 'opacity-60' : ''
+                          }`}
                         >
                           <td className="px-3 py-2">
                             <input
@@ -1033,13 +1266,33 @@ export function InventoryView({
                           </td>
                           <td className="px-3 py-2">
                             <div className="flex items-center gap-2.5">
-                              <ProductThumbnail name={p.name} imageUrl={meta?.imageUrl} size="sm" />
+                              <ProductThumbnail name={p.name} imageUrl={meta?.imageUrl || p.imageUrl} size="sm" />
                               <div className="min-w-0">
-                                <div className="font-semibold text-slate-900 dark:text-slate-100 truncate leading-tight">
-                                  {p.name}
+                                <div className="flex items-center gap-1.5 font-semibold text-slate-900 dark:text-slate-100 truncate leading-tight">
+                                  {isRestaurant && (
+                                    <span
+                                      title={itemTypeVal}
+                                      className={`inline-flex items-center justify-center w-3.5 h-3.5 rounded-[2px] border shrink-0 ${dietBorderClass}`}
+                                    >
+                                      <span className={`w-1.5 h-1.5 rounded-full ${dietDotClass}`} />
+                                    </span>
+                                  )}
+                                  <span className="truncate">{p.name}</span>
                                 </div>
-                                <div className="font-mono text-[10px] text-slate-400 truncate">
-                                  {p.hsnCode ? `HSN ${p.hsnCode} · ` : ''}GST {p.gstRate}% · {p.unit}
+                                <div className="text-[10px] text-slate-400 truncate max-w-[260px]">
+                                  {isRestaurant ? (
+                                    <>
+                                      {attrs.subCategory ? `${String(attrs.subCategory)} · ` : ''}
+                                      {addOnsList.length > 0 ? `${addOnsList.length} add-on(s) · ` : ''}
+                                      {attrs.prepNotes ? String(attrs.prepNotes) : p.description || `GST ${p.gstRate}%`}
+                                    </>
+                                  ) : isBakery ? (
+                                    p.description || `GST ${p.gstRate}%`
+                                  ) : (
+                                    <span className="font-mono">
+                                      {p.hsnCode ? `HSN ${p.hsnCode} · ` : ''}GST {p.gstRate}% · {p.unit}
+                                    </span>
+                                  )}
                                 </div>
                               </div>
                             </div>
@@ -1047,18 +1300,90 @@ export function InventoryView({
                           <td className="px-2.5 py-2 font-mono text-[11px] font-semibold text-blue-700 dark:text-blue-400 whitespace-nowrap">
                             {p.productCode || '—'}
                           </td>
-                          <td className="px-2.5 py-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                            {p.sku || '—'}
-                          </td>
-                          <td className="px-2.5 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
-                            {p.category}
-                          </td>
-                          <td className="px-2.5 py-2 text-right font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
-                            {formatINR(p.mrp ?? p.price)}
-                          </td>
-                          <td className="px-2.5 py-2 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
-                            {formatINR(p.price)}
-                          </td>
+                          {isRestaurant ? (
+                            <>
+                              <td className="px-2.5 py-2 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                {p.category}
+                              </td>
+                              <td className="px-2.5 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {String(attrs.portionSize ?? '—')}
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                                {formatINR(p.price)}
+                              </td>
+                              <td className="px-2.5 py-2 whitespace-nowrap">
+                                <span
+                                  className={`inline-flex items-center px-2 py-0.5 rounded-full text-[10px] font-semibold ${
+                                    availVal === 'Available'
+                                      ? 'bg-emerald-50 dark:bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                      : 'bg-slate-100 dark:bg-slate-800 text-slate-500 dark:text-slate-400'
+                                  }`}
+                                >
+                                  {availVal}
+                                </span>
+                              </td>
+                            </>
+                          ) : isBakery ? (
+                            <>
+                              <td className="px-2.5 py-2 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                {p.category}
+                              </td>
+                              <td className="px-2.5 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {String(attrs.flavour ?? '—')}
+                              </td>
+                              <td className="px-2.5 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {String(attrs.weightSize ?? '—')}
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                                {formatINR(p.price)}
+                              </td>
+                            </>
+                          ) : isClothing ? (
+                            <>
+                              <td className="px-2.5 py-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {String(attrs.designNo ?? '—')}
+                              </td>
+                              <td className="px-2.5 py-2 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                {p.category}
+                              </td>
+                              <td className="px-2.5 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {[p.size, p.color].filter(Boolean).join(' / ') || '—'}
+                              </td>
+                              <td className="px-2.5 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {String(attrs.fabric ?? p.fabric ?? '—')}
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                                {formatINR(p.price)}
+                              </td>
+                            </>
+                          ) : isGiftShop ? (
+                            <>
+                              <td className="px-2.5 py-2 text-slate-600 dark:text-slate-300 whitespace-nowrap">
+                                {p.category}
+                              </td>
+                              <td className="px-2.5 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {[String(attrs.designNo ?? ''), p.color].filter(Boolean).join(' / ') || '—'}
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                                {formatINR(p.price)}
+                              </td>
+                            </>
+                          ) : (
+                            <>
+                              <td className="px-2.5 py-2 font-mono text-[11px] text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {p.sku || '—'}
+                              </td>
+                              <td className="px-2.5 py-2 text-slate-500 dark:text-slate-400 whitespace-nowrap">
+                                {p.category}
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-mono text-slate-500 dark:text-slate-400 tabular-nums whitespace-nowrap">
+                                {formatINR(p.mrp ?? p.price)}
+                              </td>
+                              <td className="px-2.5 py-2 text-right font-mono font-semibold text-slate-900 dark:text-white tabular-nums whitespace-nowrap">
+                                {formatINR(p.price)}
+                              </td>
+                            </>
+                          )}
                           {inventoryEnabled && (
                             <td className="px-2.5 py-2">
                               <div className="flex flex-col items-center gap-0.5">
@@ -1276,12 +1601,12 @@ export function InventoryView({
             <div className="px-4 py-3 border-b border-slate-200 dark:border-slate-800 flex items-center justify-between shrink-0">
               <div>
                 <h2 className="font-headline text-sm font-semibold text-slate-900 dark:text-white">
-                  {editTarget ? 'Edit Product' : 'Add New Product'}
+                  {editTarget ? schema.editItemLabel : schema.addItemLabel}
                 </h2>
                 <p className="text-[11px] text-slate-500 dark:text-slate-400 font-mono">
                   {editTarget
                     ? `${editTarget.productCode}${editTarget.sku ? ` · SKU ${editTarget.sku}` : ''}`
-                    : `Auto PID: ${nextPidPreview || `PID-${String(nextSeqLive).padStart(6, '0')}`} · SKU is optional`}
+                    : `Auto PID: ${nextPidPreview || `PID-${String(nextSeqLive).padStart(6, '0')}`}${isRestaurantLike ? '' : ' · SKU is optional'}`}
                 </p>
               </div>
               <button
@@ -1303,23 +1628,34 @@ export function InventoryView({
                 </div>
               )}
 
-              {/* Section 1: Basic Information */}
+              {/* Section 1: Basic Industry-Specific Information */}
               <section className="space-y-3">
                 <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  1. Basic Information
+                  1. {isRestaurant ? 'Menu Item Details' : isBakery ? 'Bakery Item Details' : 'Basic Information'}
                 </h3>
                 <div>
                   <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                    Product Name *
+                    {isRestaurantLike ? 'Item Name *' : 'Product Name *'}
                   </label>
                   <input
                     required
                     value={form.name}
                     onChange={(e) => setForm({ ...form, name: e.target.value })}
                     className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent text-sm"
-                    placeholder="e.g. Britannia Good Day 200g"
+                    placeholder={
+                      isRestaurant
+                        ? 'e.g. Veg Noodles, Margherita Pizza'
+                        : isBakery
+                        ? 'e.g. Chocolate Truffle Cake'
+                        : isClothing
+                        ? 'e.g. Linen Casual Shirt'
+                        : isGiftShop
+                        ? 'e.g. Wooden Photo Frame'
+                        : 'e.g. Britannia Good Day 200g'
+                    }
                   />
                 </div>
+
                 <div className="grid grid-cols-2 gap-3">
                   <div>
                     <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
@@ -1338,72 +1674,295 @@ export function InventoryView({
                   </div>
                   <div>
                     <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      SKU (Optional)
+                      Category {isRestaurant ? '(custom allowed)' : ''}
                     </label>
                     <input
-                      value={form.sku}
-                      onChange={(e) => setForm({ ...form, sku: e.target.value })}
-                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                      placeholder="Optional vendor SKU"
-                    />
-                  </div>
-                </div>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Unit</label>
-                    <input
-                      value={form.unit}
-                      onChange={(e) => setForm({ ...form, unit: e.target.value })}
+                      value={form.category}
+                      onChange={(e) => setForm({ ...form, category: e.target.value })}
+                      list="smartbill-categories"
                       className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
-                      placeholder="Pack / Kg / Pcs"
+                      placeholder={schema.suggestedCategories[0] || 'General'}
                     />
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      Barcode (Optional)
-                    </label>
-                    <input
-                      value={form.barcode}
-                      onChange={(e) => setForm({ ...form, barcode: e.target.value })}
-                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                      placeholder="8901234567890"
-                    />
+                    <datalist id="smartbill-categories">
+                      {schema.suggestedCategories.map((cat) => (
+                        <option key={cat} value={cat} />
+                      ))}
+                    </datalist>
                   </div>
                 </div>
 
+                {/* Restaurant-specific fields */}
+                {isRestaurant && (
+                  <>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                          Subcategory
+                        </label>
+                        <input
+                          value={form.subCategory}
+                          onChange={(e) => setForm({ ...form, subCategory: e.target.value })}
+                          className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                          placeholder="e.g. Noodles, Starters"
+                        />
+                      </div>
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                          Item Type
+                        </label>
+                        <select
+                          value={form.itemType}
+                          onChange={(e) =>
+                            setForm({ ...form, itemType: e.target.value as 'Veg' | 'Non-Veg' | 'Egg' | 'Other' })
+                          }
+                          className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        >
+                          <option value="Veg">Veg</option>
+                          <option value="Non-Veg">Non-Veg</option>
+                          <option value="Egg">Egg</option>
+                          <option value="Other">Other</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                          Portion / Serving Size
+                        </label>
+                        <input
+                          value={form.portionSize}
+                          onChange={(e) => setForm({ ...form, portionSize: e.target.value })}
+                          className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                          placeholder="e.g. Full, Half, Regular (8&quot;)"
+                        />
+                      </div>
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                          Availability
+                        </label>
+                        <select
+                          value={form.availability}
+                          onChange={(e) =>
+                            setForm({ ...form, availability: e.target.value as 'Available' | 'Unavailable' })
+                          }
+                          className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                        >
+                          <option value="Available">Available</option>
+                          <option value="Unavailable">Unavailable</option>
+                        </select>
+                      </div>
+                    </div>
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                        Add-ons (comma-separated, Name:Price)
+                      </label>
+                      <input
+                        value={form.addOnsText}
+                        onChange={(e) => setForm({ ...form, addOnsText: e.target.value })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                        placeholder="e.g. Extra Cheese:40, Olives:30"
+                      />
+                    </div>
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                        Preparation Notes
+                      </label>
+                      <input
+                        value={form.prepNotes}
+                        onChange={(e) => setForm({ ...form, prepNotes: e.target.value })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                        placeholder="e.g. Thin crust, Medium spicy"
+                      />
+                    </div>
+                  </>
+                )}
+
+                {/* Bakery-specific fields */}
+                {isBakery && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Flavour</label>
+                      <input
+                        value={form.flavour}
+                        onChange={(e) => setForm({ ...form, flavour: e.target.value })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                        placeholder="e.g. Belgian Chocolate"
+                      />
+                    </div>
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Weight / Size</label>
+                      <input
+                        value={form.weightSize}
+                        onChange={(e) => setForm({ ...form, weightSize: e.target.value })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                        placeholder="e.g. 500g, 1 Slice"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Clothing-specific fields */}
+                {isClothing && (
+                  <>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                          Design Number
+                        </label>
+                        <input
+                          value={form.designNo}
+                          onChange={(e) => setForm({ ...form, designNo: e.target.value })}
+                          className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                          placeholder="e.g. DSN-101"
+                        />
+                      </div>
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Fabric</label>
+                        <input
+                          value={form.fabric}
+                          onChange={(e) => setForm({ ...form, fabric: e.target.value })}
+                          className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                          placeholder="e.g. Pure Linen, Cotton"
+                        />
+                      </div>
+                    </div>
+                    <div className="grid grid-cols-2 gap-3">
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Size</label>
+                        <input
+                          value={form.size}
+                          onChange={(e) => setForm({ ...form, size: e.target.value })}
+                          className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                          placeholder="e.g. S, M, L, XL"
+                        />
+                      </div>
+                      <div>
+                        <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Colour</label>
+                        <input
+                          value={form.color}
+                          onChange={(e) => setForm({ ...form, color: e.target.value })}
+                          className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                          placeholder="e.g. Sky Blue"
+                        />
+                      </div>
+                    </div>
+                  </>
+                )}
+
+                {/* Gift Shop fields */}
+                {isGiftShop && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Design</label>
+                      <input
+                        value={form.designNo}
+                        onChange={(e) => setForm({ ...form, designNo: e.target.value })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                        placeholder="e.g. Floral Engraved"
+                      />
+                    </div>
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Colour</label>
+                      <input
+                        value={form.color}
+                        onChange={(e) => setForm({ ...form, color: e.target.value })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                        placeholder="e.g. Walnut Brown"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Grocery fields */}
+                {isGrocery && (
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Batch</label>
+                      <input
+                        value={form.batchNumber}
+                        onChange={(e) => setForm({ ...form, batchNumber: e.target.value })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                        placeholder="Optional batch no."
+                      />
+                    </div>
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Expiry Date</label>
+                      <input
+                        type="date"
+                        value={form.expiryDate}
+                        onChange={(e) => setForm({ ...form, expiryDate: e.target.value })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Description */}
                 <div>
-                  <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Category</label>
-                  <input
-                    value={form.category}
-                    onChange={(e) => setForm({ ...form, category: e.target.value })}
-                    list="smartbill-categories"
-                    className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                  <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Description</label>
+                  <textarea
+                    rows={2}
+                    value={form.description}
+                    onChange={(e) => setForm({ ...form, description: e.target.value })}
+                    className="w-full px-3 py-2 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent resize-none"
+                    placeholder={isRestaurantLike ? 'Short dish description shown on menu' : 'Optional short description'}
                   />
-                  <datalist id="smartbill-categories">
-                    <option value="Staples & Groceries" />
-                    <option value="Dairy & Bakery" />
-                    <option value="Beverages & Snacks" />
-                    <option value="Personal Care" />
-                    <option value="Electronics" />
-                    <option value="Hardware" />
-                  </datalist>
                 </div>
+
+                {/* SKU / Unit / Barcode only for non-food businesses */}
+                {!isRestaurantLike && (
+                  <div className="grid grid-cols-3 gap-3">
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                        SKU (Opt.)
+                      </label>
+                      <input
+                        value={form.sku}
+                        onChange={(e) => setForm({ ...form, sku: e.target.value })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                        placeholder="Optional"
+                      />
+                    </div>
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">Unit</label>
+                      <input
+                        value={form.unit}
+                        onChange={(e) => setForm({ ...form, unit: e.target.value })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent"
+                        placeholder="pcs / kg / box"
+                      />
+                    </div>
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                        Barcode
+                      </label>
+                      <input
+                        value={form.barcode}
+                        onChange={(e) => setForm({ ...form, barcode: e.target.value })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                        placeholder="Optional"
+                      />
+                    </div>
+                  </div>
+                )}
               </section>
 
               {/* Section 2: Pricing */}
               <section className="space-y-3 pt-4 border-t border-slate-100 dark:border-slate-800">
                 <div className="flex items-center justify-between">
                   <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    2. Pricing
+                    2. Pricing &amp; Tax
                   </h3>
-                  <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
-                    Margin: {previewMargin}%
-                  </span>
+                  {inventoryEnabled && form.cost > 0 && (
+                    <span className="text-[11px] font-mono text-emerald-600 dark:text-emerald-400">
+                      Margin: {previewMargin}%
+                    </span>
+                  )}
                 </div>
-                <div className="grid grid-cols-3 gap-3">
+                <div className={`grid gap-3 ${inventoryEnabled ? 'grid-cols-3' : isRestaurantLike ? 'grid-cols-2' : 'grid-cols-3'}`}>
                   <div>
                     <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      Selling Price (₹)
+                      Selling Price (₹) *
                     </label>
                     <input
                       type="number"
@@ -1414,41 +1973,74 @@ export function InventoryView({
                       className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
                     />
                   </div>
+                  {!isRestaurantLike && (
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                        MRP (₹)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        placeholder={String(form.price)}
+                        value={form.mrp || ''}
+                        onChange={(e) => setForm({ ...form, mrp: Number(e.target.value) })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                      />
+                    </div>
+                  )}
+                  {inventoryEnabled && (
+                    <div>
+                      <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                        Purchase Cost (₹)
+                      </label>
+                      <input
+                        type="number"
+                        min={0}
+                        step="0.01"
+                        value={form.cost}
+                        onChange={(e) => setForm({ ...form, cost: Number(e.target.value) })}
+                        className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                      />
+                    </div>
+                  )}
                   <div>
                     <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      MRP (₹)
+                      GST Slab (%)
                     </label>
-                    <input
-                      type="number"
-                      min={0}
-                      step="0.01"
-                      placeholder={String(form.price)}
-                      value={form.mrp || ''}
-                      onChange={(e) => setForm({ ...form, mrp: Number(e.target.value) })}
-                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                    />
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      Purchase Cost (₹)
-                    </label>
-                    <input
-                      type="number"
-                      min={0}
-                      step="0.01"
-                      value={form.cost}
-                      onChange={(e) => setForm({ ...form, cost: Number(e.target.value) })}
-                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                    />
+                    <select
+                      value={form.gstRate}
+                      onChange={(e) => setForm({ ...form, gstRate: Number(e.target.value) })}
+                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
+                    >
+                      <option value={0}>0% (Exempt)</option>
+                      <option value={5}>5%</option>
+                      <option value={12}>12%</option>
+                      <option value={18}>18%</option>
+                      <option value={28}>28%</option>
+                    </select>
                   </div>
                 </div>
+                {!isRestaurantLike && (
+                  <div className="max-w-[50%]">
+                    <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
+                      HSN Code (Optional)
+                    </label>
+                    <input
+                      value={form.hsnCode}
+                      onChange={(e) => setForm({ ...form, hsnCode: e.target.value })}
+                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
+                      placeholder="e.g. 6205"
+                    />
+                  </div>
+                )}
               </section>
 
-              {/* Section 3: Inventory (only shown when Stock Maintenance is enabled) */}
+              {/* Section 3: Inventory (ONLY shown when Stock Maintenance is enabled) */}
               {inventoryEnabled && (
                 <section className="space-y-3 pt-4 border-t border-slate-100 dark:border-slate-800">
                   <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                    3. Inventory
+                    3. Inventory &amp; Stock
                   </h3>
                   <div className="grid grid-cols-2 gap-3">
                     {!editTarget && (
@@ -1481,46 +2073,10 @@ export function InventoryView({
                 </section>
               )}
 
-              {/* Section 4: GST & HSN */}
-              <section className="space-y-3 pt-4 border-t border-slate-100 dark:border-slate-800">
-                <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400">
-                  4. GST &amp; HSN
-                </h3>
-                <div className="grid grid-cols-2 gap-3">
-                  <div>
-                    <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      GST Slab (%)
-                    </label>
-                    <select
-                      value={form.gstRate}
-                      onChange={(e) => setForm({ ...form, gstRate: Number(e.target.value) })}
-                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900"
-                    >
-                      <option value={0}>0% (Exempt)</option>
-                      <option value={5}>5%</option>
-                      <option value={12}>12%</option>
-                      <option value={18}>18%</option>
-                      <option value={28}>28%</option>
-                    </select>
-                  </div>
-                  <div>
-                    <label className="block mb-1 font-medium text-slate-700 dark:text-slate-300">
-                      HSN Code
-                    </label>
-                    <input
-                      value={form.hsnCode}
-                      onChange={(e) => setForm({ ...form, hsnCode: e.target.value })}
-                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-transparent font-mono"
-                      placeholder="e.g. 1905"
-                    />
-                  </div>
-                </div>
-              </section>
-
-              {/* Section 5: Product Image (Optional) */}
+              {/* Section 4: Image (Optional) */}
               <section className="space-y-3 pt-4 border-t border-slate-100 dark:border-slate-800">
                 <h3 className="text-[11px] font-semibold uppercase tracking-wider text-slate-400 flex items-center gap-1.5">
-                  <ImageIcon className="w-3.5 h-3.5" /> 5. Product Image
+                  <ImageIcon className="w-3.5 h-3.5" /> {isRestaurantLike ? 'Item Photo' : 'Product Image'}
                 </h3>
                 <div className="flex items-center gap-3">
                   <ProductThumbnail name={form.name || 'P'} imageUrl={form.imageUrl} size="lg" />
@@ -1783,7 +2339,12 @@ export function InventoryView({
             <div className="flex items-center justify-between">
               <div className="flex items-center gap-2">
                 <FileSpreadsheet className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                <h2 className="font-headline text-base font-semibold">Import Inventory from Excel / CSV</h2>
+                <div>
+                  <h2 className="font-headline text-base font-semibold leading-tight">{schema.importModalTitle}</h2>
+                  <p className="text-[11px] text-slate-500">
+                    Template: <span className="font-mono">{templateFilename}</span> · Auto PID · SKU optional
+                  </p>
+                </div>
               </div>
               <button
                 type="button"
@@ -1804,11 +2365,11 @@ export function InventoryView({
               />
               <button
                 type="button"
-                onClick={() => downloadInventoryTemplate({ inventoryEnabled })}
+                onClick={() => downloadInventoryTemplate({ businessType, inventoryEnabled })}
                 className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 font-medium hover:underline cursor-pointer"
               >
                 <Download className="w-3.5 h-3.5" />
-                {inventoryEnabled ? 'Download Stock Template' : 'Download Billing-Only Template'}
+                Download {schema.templateLabel}
               </button>
             </div>
 
@@ -1876,11 +2437,34 @@ export function InventoryView({
                     <thead className="bg-slate-50 dark:bg-slate-800/50 sticky top-0">
                       <tr>
                         <th className="px-2.5 py-2 whitespace-nowrap">Generated PID</th>
-                        <th className="px-2.5 py-2">Product Name</th>
-                        <th className="px-2.5 py-2 whitespace-nowrap">SKU (Opt.)</th>
-                        <th className="px-2.5 py-2 text-right">MRP</th>
+                        <th className="px-2.5 py-2">{isRestaurantLike ? 'Item Name' : 'Product Name'}</th>
+                        <th className="px-2.5 py-2 whitespace-nowrap">Category</th>
+                        {isRestaurant && (
+                          <>
+                            <th className="px-2.5 py-2 whitespace-nowrap">Type</th>
+                            <th className="px-2.5 py-2 whitespace-nowrap">Portion</th>
+                            <th className="px-2.5 py-2 whitespace-nowrap">Add-ons</th>
+                          </>
+                        )}
+                        {isBakery && (
+                          <>
+                            <th className="px-2.5 py-2 whitespace-nowrap">Flavour</th>
+                            <th className="px-2.5 py-2 whitespace-nowrap">Weight/Size</th>
+                          </>
+                        )}
+                        {isClothing && (
+                          <>
+                            <th className="px-2.5 py-2 whitespace-nowrap">Design No.</th>
+                            <th className="px-2.5 py-2 whitespace-nowrap">Size / Colour</th>
+                          </>
+                        )}
+                        {!isRestaurantLike && !isClothing && (
+                          <th className="px-2.5 py-2 whitespace-nowrap">SKU (Opt.)</th>
+                        )}
                         <th className="px-2.5 py-2 text-right whitespace-nowrap">Selling Price</th>
-                        <th className="px-2.5 py-2 text-right">Stock</th>
+                        {inventoryEnabled && (
+                          <th className="px-2.5 py-2 text-right">Stock</th>
+                        )}
                         <th className="px-2.5 py-2">Status</th>
                       </tr>
                     </thead>
@@ -1891,12 +2475,35 @@ export function InventoryView({
                             {r.previewPid || '—'}
                           </td>
                           <td className="px-2.5 py-1.5">{r.name || '—'}</td>
-                          <td className="px-2.5 py-1.5 font-mono text-slate-500">{r.sku || '—'}</td>
-                          <td className="px-2.5 py-1.5 text-right font-mono text-slate-500">
-                            {formatINR(r.mrp ?? r.price)}
-                          </td>
+                          <td className="px-2.5 py-1.5 text-slate-600 dark:text-slate-300">{r.category || '—'}</td>
+                          {isRestaurant && (
+                            <>
+                              <td className="px-2.5 py-1.5 whitespace-nowrap">{r.itemType || 'Veg'}</td>
+                              <td className="px-2.5 py-1.5 whitespace-nowrap text-slate-500">{r.portionSize || '—'}</td>
+                              <td className="px-2.5 py-1.5 text-slate-500 truncate max-w-[140px]">{r.addOns || '—'}</td>
+                            </>
+                          )}
+                          {isBakery && (
+                            <>
+                              <td className="px-2.5 py-1.5 text-slate-500">{r.flavour || '—'}</td>
+                              <td className="px-2.5 py-1.5 text-slate-500">{r.weightSize || '—'}</td>
+                            </>
+                          )}
+                          {isClothing && (
+                            <>
+                              <td className="px-2.5 py-1.5 font-mono text-slate-500">{r.designNo || '—'}</td>
+                              <td className="px-2.5 py-1.5 text-slate-500">
+                                {[r.size, r.color].filter(Boolean).join(' / ') || '—'}
+                              </td>
+                            </>
+                          )}
+                          {!isRestaurantLike && !isClothing && (
+                            <td className="px-2.5 py-1.5 font-mono text-slate-500">{r.sku || '—'}</td>
+                          )}
                           <td className="px-2.5 py-1.5 text-right font-mono">{formatINR(r.price)}</td>
-                          <td className="px-2.5 py-1.5 text-right font-mono">{r.stock}</td>
+                          {inventoryEnabled && (
+                            <td className="px-2.5 py-1.5 text-right font-mono">{r.stock}</td>
+                          )}
                           <td className="px-2.5 py-1.5 whitespace-nowrap">
                             {r.error ? (
                               <span className="text-red-600 font-medium" title={r.error}>
@@ -1945,6 +2552,8 @@ export function InventoryView({
       {showSmartImport && activeBranchId && (
         <SmartImportModal
           branchId={activeBranchId}
+          businessType={businessType}
+          inventoryEnabled={inventoryEnabled}
           existingProducts={products}
           nextProductSeq={nextSeqLive}
           onClose={() => setShowSmartImport(false)}

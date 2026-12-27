@@ -57,6 +57,7 @@ export function InvoiceCreatedModal({
               <div className="text-[11px] text-slate-500">Customer</div>
               <div className="text-sm font-semibold text-slate-900 dark:text-white">{invoice.customerName}</div>
               <div className="text-[11px] text-slate-500 mt-0.5">
+                {invoice.orderType ? `${invoice.orderType}${invoice.tableNumber ? ` (Table ${invoice.tableNumber})` : ''} · ` : ''}
                 {invoice.mode} ·{' '}
                 <span className={invoice.status === 'Paid' ? 'font-medium text-emerald-600 dark:text-emerald-400' : 'font-medium text-amber-600 dark:text-amber-400'}>
                   {invoice.status}

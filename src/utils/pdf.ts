@@ -164,19 +164,41 @@ export function downloadInvoicePDF(invoice: Invoice, settings: StoreSettings) {
 }
 
 export function buildWhatsAppShareUrl(invoice: Invoice, settings: StoreSettings): string {
-  const msg = [
-    `*${settings.businessName}* — Tax Invoice`,
-    `Invoice #: ${invoice.invoiceNumber}`,
-    `Date: ${invoice.date}`,
-    `Customer: ${invoice.customerName}`,
-    `Total: ₹${invoice.total.toFixed(2)} (${invoice.mode} · ${invoice.status})`,
-    settings.upiId ? `UPI ID: ${settings.upiId}` : '',
-    '',
-    'Please find the PDF invoice attached manually if required.',
-    'Thank you for your business!',
-  ]
-    .filter(Boolean)
-    .join('\n');
+  const isFood = settings.businessType === 'restaurant' || settings.businessType === 'bakery';
+  const itemLines = (invoice.items ?? []).map((it) => {
+    const lineAmt = it.lineTotal ?? it.price * it.qty * (1 - (it.discountPct || 0) / 100);
+    return `${it.name} x ${it.qty} — ₹${lineAmt.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })}`;
+  });
+  const parts = isFood
+    ? [
+        invoice.customerName && invoice.customerName.toLowerCase() !== 'walk-in customer'
+          ? `Hello ${invoice.customerName},`
+          : 'Hello,',
+        `Thank you for ${settings.businessType === 'bakery' ? 'ordering from' : 'visiting'} *${settings.businessName}*!`,
+        '',
+        `Invoice No: ${invoice.invoiceNumber}`,
+        invoice.orderType
+          ? `Order Type: ${invoice.orderType}${invoice.tableNumber ? ` (Table ${invoice.tableNumber})` : ''}`
+          : '',
+        itemLines.length > 0 ? '' : '',
+        ...(itemLines.length > 0 ? ['Ordered Items:', ...itemLines, ''] : []),
+        `Total Amount: ₹${invoice.total.toLocaleString('en-IN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })} (${invoice.mode} · ${invoice.status})`,
+        settings.upiId ? `UPI ID: ${settings.upiId}` : '',
+        '',
+        'Thank you for your order!',
+      ]
+    : [
+        `*${settings.businessName}* — Tax Invoice`,
+        `Invoice #: ${invoice.invoiceNumber}`,
+        `Date: ${invoice.date}`,
+        `Customer: ${invoice.customerName}`,
+        ...(itemLines.length > 0 && itemLines.length <= 12 ? ['', 'Items:', ...itemLines, ''] : []),
+        `Total: ₹${invoice.total.toFixed(2)} (${invoice.mode} · ${invoice.status})`,
+        settings.upiId ? `UPI ID: ${settings.upiId}` : '',
+        '',
+        'Thank you for your business!',
+      ];
+  const msg = parts.filter((line, idx, arr) => line !== '' || (idx > 0 && arr[idx - 1] !== '')).join('\n');
   return buildNativeWhatsAppUrl(msg);
 }
 

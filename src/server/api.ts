@@ -69,6 +69,11 @@ import {
   normalizeEnabledModules,
   type BusinessTypeKey,
 } from '../config/businessConfig.ts';
+import {
+  getIndustryExcelSchema,
+  isFoodServiceType,
+  parseAddOnsString,
+} from '../config/industrySchemas.ts';
 
 async function getBusinessConfigFlags(bizId: number): Promise<{
   businessType: BusinessTypeKey;
@@ -1190,6 +1195,7 @@ apiRouter.post('/products', requireFeature('product_management'), requireRoles([
 
   try {
     const emp = await getEmployeeForUser(bizId, ctx.userId);
+    const bizCfg = await getBusinessConfigFlags(bizId);
     const created = await db.transaction(async (tx) => {
       await tx
         .insert(productCategories)
@@ -1197,6 +1203,7 @@ apiRouter.post('/products', requireFeature('product_management'), requireRoles([
         .onConflictDoNothing();
 
       const productCode = await allocateProductCode(tx, bizId);
+      const isMenuDefault = isFoodServiceType(bizCfg.businessType);
 
       const [prod] = await tx
         .insert(products)
@@ -1221,7 +1228,12 @@ apiRouter.post('/products', requireFeature('product_management'), requireRoles([
           size: (d.size ?? '').trim(),
           weightLabel: (d.weightLabel ?? '').trim(),
           description: (d.description ?? '').trim(),
-          industryKey: typeof req.body?.industryKey === 'string' ? req.body.industryKey : 'general_retail',
+          industryKey:
+            typeof req.body?.industryKey === 'string' && req.body.industryKey.trim()
+              ? req.body.industryKey.trim()
+              : bizCfg.businessType,
+          isMenuItem:
+            typeof req.body?.isMenuItem === 'boolean' ? req.body.isMenuItem : isMenuDefault,
           attributesJson:
             req.body?.attributesJson && typeof req.body.attributesJson === 'object' ? req.body.attributesJson : {},
           wholesaleSlabsJson: Array.isArray(req.body?.wholesaleSlabsJson) ? req.body.wholesaleSlabsJson : [],
@@ -1258,23 +1270,25 @@ apiRouter.post('/products', requireFeature('product_management'), requireRoles([
         businessId: bizId,
         branchId: b.id,
         productId: prod.id,
-        quantity: b.id === d.branchId ? d.stock : 0,
+        quantity: b.id === d.branchId ? (bizCfg.inventoryEnabled ? d.stock : 0) : 0,
       }));
       await tx.insert(inventory).values(invSeedValues).onConflictDoNothing();
 
-      await tx.insert(stockMovements).values({
-        businessId: bizId,
-        branchId: d.branchId,
-        productId: prod.id,
-        employeeId: emp?.id ?? null,
-        previousQty: 0,
-        newQty: d.stock,
-        changeQty: d.stock,
-        operationType: 'OPENING',
-        referenceType: 'MANUAL',
-        referenceId: prod.productCode || prod.sku,
-        notes: 'Initial opening stock',
-      });
+      if (bizCfg.inventoryEnabled && d.stock > 0) {
+        await tx.insert(stockMovements).values({
+          businessId: bizId,
+          branchId: d.branchId,
+          productId: prod.id,
+          employeeId: emp?.id ?? null,
+          previousQty: 0,
+          newQty: d.stock,
+          changeQty: d.stock,
+          operationType: 'OPENING',
+          referenceType: 'MANUAL',
+          referenceId: prod.productCode || prod.sku,
+          notes: 'Initial opening stock',
+        });
+      }
 
       return { prod, qr };
     });
@@ -1643,6 +1657,7 @@ apiRouter.post('/products/import', requireFeature('product_management'), require
           color: z.string().max(80).optional(),
           size: z.string().max(80).optional(),
           brand: z.string().max(80).optional(),
+          fabric: z.string().max(80).optional(),
           extraAttributes: z.record(z.string(), z.unknown()).optional(),
         })
       )
@@ -1664,6 +1679,9 @@ apiRouter.post('/products/import', requireFeature('product_management'), require
   }
   const emp = await getEmployeeForUser(bizId, ctx.userId);
   const bizCfg = await getBusinessConfigFlags(bizId);
+  const industrySchema = getIndustryExcelSchema(bizCfg.businessType);
+  const disallowedFields = new Set(industrySchema.disallowedAutoFields ?? []);
+  const isFoodBiz = isFoodServiceType(bizCfg.businessType);
 
   let imported = 0;
   let updated = 0;
@@ -1817,9 +1835,12 @@ apiRouter.post('/products/import', requireFeature('product_management'), require
             reorderLevel: r.reorderLevel ?? existing.reorderLevel,
             unit: (r.unit ?? existing.unit).trim(),
             description: r.description !== undefined ? r.description.trim() : existing.description,
-            color: r.color !== undefined ? r.color.trim() : existing.color,
-            size: r.size !== undefined ? r.size.trim() : existing.size,
-            brand: r.brand !== undefined ? r.brand.trim() : existing.brand,
+            color: !disallowedFields.has('color') && r.color !== undefined ? r.color.trim() : existing.color,
+            size: !disallowedFields.has('size') && r.size !== undefined ? r.size.trim() : existing.size,
+            brand: !disallowedFields.has('brand') && r.brand !== undefined ? r.brand.trim() : existing.brand,
+            fabric: !disallowedFields.has('fabric') && r.fabric !== undefined ? r.fabric.trim() : existing.fabric,
+            industryKey: bizCfg.businessType,
+            isMenuItem: isFoodBiz ? true : existing.isMenuItem,
             attributesJson: mergedAttrs,
             archived: false,
             updatedAt: new Date(),
@@ -1890,11 +1911,14 @@ apiRouter.post('/products/import', requireFeature('product_management'), require
               cost: entry.row.cost ?? 0,
               gstRate: entry.row.gstRate ?? 5,
               reorderLevel: entry.row.reorderLevel ?? 10,
-              unit: (entry.row.unit ?? 'Unit').trim() || 'Unit',
+              unit: (entry.row.unit ?? (isFoodBiz ? 'Plate' : 'pcs')).trim() || 'pcs',
               description: (entry.row.description ?? '').trim(),
-              color: (entry.row.color ?? '').trim(),
-              size: (entry.row.size ?? '').trim(),
-              brand: (entry.row.brand ?? '').trim(),
+              color: disallowedFields.has('color') ? '' : (entry.row.color ?? '').trim(),
+              size: disallowedFields.has('size') ? '' : (entry.row.size ?? '').trim(),
+              brand: disallowedFields.has('brand') ? '' : (entry.row.brand ?? '').trim(),
+              fabric: disallowedFields.has('fabric') ? '' : (entry.row.fabric ?? '').trim(),
+              industryKey: bizCfg.businessType,
+              isMenuItem: isFoodBiz,
               attributesJson: entry.row.extraAttributes ?? {},
             };
           });
@@ -2005,6 +2029,15 @@ const createInvoiceSchema = z.object({
         variantId: z.number().int().positive().nullable().optional(),
         batchNumber: z.string().max(60).optional(),
         modifierOptionIds: z.array(z.number().int().positive()).optional(),
+        customAddOns: z
+          .array(
+            z.object({
+              name: z.string().min(1).max(80),
+              price: z.number().min(0).optional(),
+            })
+          )
+          .max(30)
+          .optional(),
         qty: z.number().int().positive(),
         weightQty: z.number().positive().optional(),
         discountPct: z.number().min(0).max(100).default(0),
@@ -2264,6 +2297,25 @@ apiRouter.post('/invoices', requireFeature('pos_billing'), async (req: AuthReque
           for (const opt of optRows) {
             unitPrice += Number(opt.priceDelta || 0);
             appliedModifiers.push({ name: 'Add-on', option: opt.label, price: Number(opt.priceDelta || 0) });
+          }
+        }
+        // Server-authoritative inline menu add-ons stored in product.attributesJson.addOns
+        if (Array.isArray(reqItem.customAddOns) && reqItem.customAddOns.length > 0) {
+          const allowedAddOns = parseAddOnsString(
+            (prod.attributesJson as Record<string, unknown> | null)?.addOns
+          );
+          const allowedMap = new Map(allowedAddOns.map((a) => [a.name.trim().toLowerCase(), a]));
+          const seenAddOn = new Set<string>();
+          for (const reqAdd of reqItem.customAddOns) {
+            const key = reqAdd.name.trim().toLowerCase();
+            if (!key || seenAddOn.has(key)) continue;
+            const matched = allowedMap.get(key);
+            if (matched) {
+              seenAddOn.add(key);
+              const addPrice = Number.isFinite(matched.price) && matched.price >= 0 ? matched.price : 0;
+              unitPrice += addPrice;
+              appliedModifiers.push({ name: 'Add-on', option: matched.name, price: addPrice });
+            }
           }
         }
 

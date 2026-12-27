@@ -1,8 +1,11 @@
 import { useMemo, useState } from 'react';
 import * as XLSX from 'xlsx';
 import { AlertCircle, CheckCircle2, FileSpreadsheet, Loader2, Upload, X } from 'lucide-react';
+import { Download } from 'lucide-react';
 import { authFetch } from '../lib/firebase';
 import type { Product } from '../types';
+import { getIndustryExcelSchema } from '../config/industrySchemas';
+import { downloadInventoryTemplate } from '../utils/excel';
 
 interface SuggestedMapping {
   header: string;
@@ -26,17 +29,22 @@ const formatPreviewPid = (seq: number) => `PID-${String(Math.max(1, seq)).padSta
 
 export function SmartImportModal({
   branchId,
+  businessType,
+  inventoryEnabled = false,
   existingProducts = [],
   nextProductSeq: initialNextSeq = 1,
   onClose,
   onImported,
 }: {
   branchId: number;
+  businessType?: string;
+  inventoryEnabled?: boolean;
   existingProducts?: Product[];
   nextProductSeq?: number;
   onClose: () => void;
   onImported: () => void;
 }) {
+  const schema = getIndustryExcelSchema(businessType);
   const [fileName, setFileName] = useState('');
   const [rows, setRows] = useState<Array<Record<string, unknown>>>([]);
   const [analysis, setAnalysis] = useState<AnalyzeResponse | null>(null);
@@ -214,25 +222,40 @@ export function SmartImportModal({
           )}
 
           {!analysis && !result && (
-            <label className="flex flex-col items-center justify-center gap-2 border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl py-10 px-4 text-center cursor-pointer hover:border-blue-400 transition-colors">
-              {busy ? (
-                <Loader2 className="w-7 h-7 animate-spin text-blue-600" />
-              ) : (
-                <Upload className="w-7 h-7 text-slate-400" />
-              )}
-              <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
-                {busy ? 'Analyzing columns & sample values...' : 'Select Excel (.xlsx, .xls) or CSV file'}
+            <div className="space-y-3">
+              <div className="flex flex-wrap items-center justify-between gap-2 px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-200 dark:border-slate-700 text-xs">
+                <span className="text-slate-600 dark:text-slate-300">
+                  Configured template: <strong className="text-slate-900 dark:text-white">{schema.templateLabel}</strong>
+                </span>
+                <button
+                  type="button"
+                  onClick={() => downloadInventoryTemplate({ businessType, inventoryEnabled })}
+                  className="inline-flex items-center gap-1 text-blue-600 dark:text-blue-400 font-medium hover:underline cursor-pointer"
+                >
+                  <Download className="w-3.5 h-3.5" />
+                  Download Template
+                </button>
               </div>
-              <div className="text-[11px] text-slate-500">
-                Up to 5,000 rows per import · Unique PIDs are auto-generated · SKU is optional
-              </div>
-              <input
-                type="file"
-                accept=".xlsx,.xls,.csv"
-                className="hidden"
-                onChange={(e) => void handleFile(e.target.files?.[0])}
-              />
-            </label>
+              <label className="flex flex-col items-center justify-center gap-2 border-2 border-dashed border-slate-300 dark:border-slate-700 rounded-xl py-10 px-4 text-center cursor-pointer hover:border-blue-400 transition-colors">
+                {busy ? (
+                  <Loader2 className="w-7 h-7 animate-spin text-blue-600" />
+                ) : (
+                  <Upload className="w-7 h-7 text-slate-400" />
+                )}
+                <div className="text-xs font-semibold text-slate-800 dark:text-slate-200">
+                  {busy ? 'Analyzing columns & sample values...' : 'Select Excel (.xlsx, .xls) or CSV file'}
+                </div>
+                <div className="text-[11px] text-slate-500">
+                  Up to 5,000 rows per import · Unique PIDs are auto-generated · SKU is optional
+                </div>
+                <input
+                  type="file"
+                  accept=".xlsx,.xls,.csv"
+                  className="hidden"
+                  onChange={(e) => void handleFile(e.target.files?.[0])}
+                />
+              </label>
+            </div>
           )}
 
           {analysis && !result && (

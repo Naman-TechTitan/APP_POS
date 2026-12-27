@@ -7,6 +7,15 @@ import type {
   Product,
   StockMovement,
 } from '../types';
+import {
+  formatAddOnsString,
+  getIndustryExcelSchema,
+  getTemplateColumns,
+  getTemplateFilename,
+  normalizeAvailability,
+  normalizeItemType,
+  parseAddOnsString,
+} from '../config/industrySchemas.ts';
 
 export interface ParsedProductRow {
   productCode?: string;
@@ -16,6 +25,7 @@ export interface ParsedProductRow {
   name: string;
   hsnCode: string;
   category: string;
+  subCategory?: string;
   price: number;
   mrp?: number;
   cost: number;
@@ -27,6 +37,18 @@ export interface ParsedProductRow {
   color?: string;
   size?: string;
   brand?: string;
+  fabric?: string;
+  designNo?: string;
+  itemType?: 'Veg' | 'Non-Veg' | 'Egg' | 'Other';
+  portionSize?: string;
+  prepNotes?: string;
+  addOns?: string;
+  availability?: 'Available' | 'Unavailable';
+  flavour?: string;
+  weightSize?: string;
+  batchNumber?: string;
+  expiryDate?: string;
+  variants?: string;
   extraAttributes?: Record<string, unknown>;
   error?: string;
   duplicate?: boolean;
@@ -46,6 +68,8 @@ export interface ParseInventoryOptions {
   existingPidMeta?: Map<string, ExistingPidMeta>; // PID uppercase -> existing metadata for conflict check
   existingSkus?: Set<string> | Map<string, string>; // SKU uppercase -> existing productCode (if Map)
   nextProductSeq?: number;
+  businessType?: string | null;
+  inventoryEnabled?: boolean;
 }
 
 const KNOWN_COLUMN_KEYS = new Set([
@@ -56,6 +80,7 @@ const KNOWN_COLUMN_KEYS = new Set([
   'product_code',
   'item id',
   'sku',
+  'sku (optional)',
   'code',
   'item code',
   'part no',
@@ -67,6 +92,9 @@ const KNOWN_COLUMN_KEYS = new Set([
   'product',
   'product name',
   'item name',
+  'dish',
+  'dish name',
+  'menu item',
   'title',
   'hsn',
   'hsn code',
@@ -74,11 +102,13 @@ const KNOWN_COLUMN_KEYS = new Set([
   'hsn/sac',
   'category',
   'categories',
+  'cuisine',
   'sub category',
   'sub categories',
   'subcategory',
   'group',
   'department',
+  'design',
   'design no',
   'design no.',
   'design number',
@@ -89,6 +119,8 @@ const KNOWN_COLUMN_KEYS = new Set([
   'rate',
   'sp',
   'unit price',
+  'wholesale price',
+  'moq',
   'mrp',
   'max retail price',
   'retail price',
@@ -119,9 +151,49 @@ const KNOWN_COLUMN_KEYS = new Set([
   'size',
   'color',
   'colour',
+  'fabric',
+  'material',
   'hashtags',
   'brand',
   'branch',
+  // Restaurant & Cafe
+  'item type',
+  'food type',
+  'veg/non-veg',
+  'veg / non-veg',
+  'dietary',
+  'portion',
+  'portion size',
+  'portion / serving size',
+  'serving size',
+  'prep notes',
+  'preparation notes',
+  'kitchen notes',
+  'add-ons',
+  'addons',
+  'add ons',
+  'extras',
+  'availability',
+  'status',
+  'in stock',
+  // Bakery
+  'flavour',
+  'flavor',
+  'weight',
+  'weight/size',
+  'weight / size',
+  // Grocery
+  'batch',
+  'batch number',
+  'batch no',
+  'expiry',
+  'expiry date',
+  'exp date',
+  // E-commerce
+  'variants',
+  'variant',
+  'attributes',
+  'qr code',
 ]);
 
 function formatPreviewPid(seq: number): string {
@@ -145,14 +217,20 @@ function parseNumericField(raw: string): number {
   return Number(cleaned);
 }
 
-export async function parseInventoryFile(
-  file: File,
+export function parseInventoryWorkbook(
+  wb: XLSX.WorkBook,
   existingSkusOrOptions: Set<string> | ParseInventoryOptions
-): Promise<{ rows: ParsedProductRow[]; errors: string[] }> {
+): { rows: ParsedProductRow[]; errors: string[] } {
   const opts: ParseInventoryOptions =
     existingSkusOrOptions instanceof Set
       ? { existingSkus: existingSkusOrOptions }
       : existingSkusOrOptions;
+
+  const schema = getIndustryExcelSchema(opts.businessType);
+  const disallowed = new Set(schema.disallowedAutoFields ?? []);
+  const isRestaurant = opts.businessType === 'restaurant';
+  const isBakery = opts.businessType === 'bakery';
+  const isFood = isRestaurant || isBakery;
 
   const existingPids = opts.existingPids ?? new Map<string, string>();
   const existingPidMeta = opts.existingPidMeta ?? new Map<string, ExistingPidMeta>();
@@ -163,8 +241,6 @@ export async function parseInventoryFile(
   const existingSkuToPid = opts.existingSkus instanceof Map ? opts.existingSkus : new Map<string, string>();
   let nextSeq = Math.max(1, Math.floor(opts.nextProductSeq ?? 1));
 
-  const buf = await file.arrayBuffer();
-  const wb = XLSX.read(buf, { type: 'array' });
   const sheetName = wb.SheetNames[0];
   if (!sheetName) {
     return { rows: [], errors: ['Uploaded file contains no sheets.'] };
@@ -172,7 +248,7 @@ export async function parseInventoryFile(
   const sheet = wb.Sheets[sheetName];
   const raw = XLSX.utils.sheet_to_json<Record<string, unknown>>(sheet, { defval: '' });
   if (raw.length === 0) {
-    return { rows: [], errors: ['No product rows found in the uploaded file.'] };
+    return { rows: [], errors: [`No ${schema.itemNounSingular.toLowerCase()} rows found in the uploaded file.`] };
   }
 
   const seenPidsInFile = new Set<string>();
@@ -182,22 +258,49 @@ export async function parseInventoryFile(
 
   raw.forEach((r, idx) => {
     const productCode = getField(r, ['pid', 'product id', 'product_id', 'product code', 'product_code', 'item id']).toUpperCase();
-    const sku = getField(r, ['sku', 'code', 'item code', 'part no']).toUpperCase();
+    const sku = getField(r, ['sku (optional)', 'sku', 'code', 'item code', 'part no']).toUpperCase();
     const barcode = getField(r, ['barcode', 'ean', 'upc', 'gtin']);
-    const name = getField(r, ['name', 'product', 'product name', 'item name', 'title']);
+    const name = getField(r, ['item name', 'dish name', 'menu item', 'dish', 'product name', 'product', 'name', 'title']);
     const hsnCode = getField(r, ['hsn', 'hsn code', 'hsncode', 'hsn/sac']);
-    const category = getField(r, ['categories', 'category', 'group', 'department']) || 'General';
+    const category = getField(r, ['categories', 'category', 'cuisine', 'group', 'department']) || (isRestaurant ? 'General' : 'General');
     const subCategory = getField(r, ['sub categories', 'sub category', 'subcategory']);
     // Design No. is strictly an optional reference field — never treated as PID.
-    const designNo = getField(r, ['design no.', 'design no', 'design number']);
+    const rawDesignNo = getField(r, ['design no.', 'design no', 'design number', 'design']);
     const description = getField(r, ['description']);
     const itemsIncluded = getField(r, ['item included in the package', 'items included']);
     const moreInfo = getField(r, ['more information']);
-    const size = getField(r, ['size']);
-    const color = getField(r, ['color', 'colour']);
+    const rawSize = getField(r, ['size']);
+    const rawColor = getField(r, ['color', 'colour']);
+    const rawFabric = getField(r, ['fabric', 'material']);
     const hashtags = getField(r, ['hashtags']);
-    const brand = getField(r, ['brand']);
+    const rawBrand = getField(r, ['brand']);
     const branchLabel = getField(r, ['branch']);
+
+    // Industry-specific fields
+    const rawItemType = getField(r, ['item type', 'food type', 'veg/non-veg', 'veg / non-veg', 'dietary']);
+    const portionSize = getField(r, ['portion / serving size', 'serving size', 'portion size', 'portion']);
+    const prepNotes = getField(r, ['preparation notes', 'prep notes', 'kitchen notes']);
+    const rawAddOns = getField(r, ['add-ons', 'addons', 'add ons', 'extras']);
+    const rawAvailability = getField(r, ['availability', 'status', 'in stock']);
+    const flavour = getField(r, ['flavour', 'flavor']);
+    const weightSize = getField(r, ['weight/size', 'weight / size', 'weight']);
+    const batchNumber = getField(r, ['batch number', 'batch no', 'batch']);
+    const expiryDate = getField(r, ['expiry date', 'exp date', 'expiry']);
+    const variants = getField(r, ['variants', 'variant']);
+    const attributesCol = getField(r, ['attributes']);
+    const moqText = getField(r, ['moq']);
+    const wholesalePriceText = getField(r, ['wholesale price']);
+
+    const size = disallowed.has('size') ? '' : rawSize;
+    const color = disallowed.has('color') ? '' : rawColor;
+    const fabric = disallowed.has('fabric') ? '' : rawFabric;
+    const designNo = disallowed.has('designNo') ? '' : rawDesignNo;
+    const brand = disallowed.has('brand') ? '' : rawBrand;
+
+    const itemType = isFood && rawItemType ? normalizeItemType(rawItemType) : isRestaurant ? 'Veg' : undefined;
+    const availability = isFood && rawAvailability ? normalizeAvailability(rawAvailability) : isRestaurant ? 'Available' : undefined;
+    const parsedAddOns = isFood && rawAddOns ? parseAddOnsString(rawAddOns) : [];
+    const normalizedAddOnsStr = parsedAddOns.length > 0 ? formatAddOnsString(parsedAddOns) : '';
 
     const priceText = getField(r, ['selling price', 'sale price', 'price', 'rate', 'sp', 'unit price']);
     const discountPriceText = getField(r, ['discount price']);
@@ -213,17 +316,38 @@ export async function parseInventoryFile(
     const gstRaw = parseNumericField(getField(r, ['gst', 'gst rate', 'gst rate %', 'tax', 'gst %', 'gst_rate']) || '5');
     const stockRaw = Math.floor(parseNumericField(getField(r, ['stock', 'qty', 'quantity', 'opening stock']) || '0'));
     const reorderRaw = Math.floor(parseNumericField(getField(r, ['reorder', 'reorder level', 'min stock', 'minimum stock level']) || '10'));
-    const unit = getField(r, ['unit', 'uom']) || 'Unit';
+    const defaultUnit = isRestaurant ? 'Plate' : isBakery ? 'pcs' : opts.businessType === 'wholesale' ? 'box' : 'pcs';
+    const unit = getField(r, ['unit', 'uom']) || defaultUnit;
 
-    // Preserve structured catalog attributes + any unknown Excel columns in extraAttributes
+    // Preserve structured industry attributes + ALL unknown Excel columns in extraAttributes (zero data loss)
     const extraAttributes: Record<string, unknown> = {};
     if (designNo) extraAttributes.designNo = designNo;
     if (subCategory) extraAttributes.subCategory = subCategory;
+    if (fabric) extraAttributes.fabric = fabric;
     if (Number.isFinite(parsedDiscount) && parsedDiscount > 0) extraAttributes.discountPrice = parsedDiscount;
     if (itemsIncluded) extraAttributes.itemsIncluded = itemsIncluded;
     if (moreInfo) extraAttributes.moreInfo = moreInfo;
     if (hashtags) extraAttributes.hashtags = hashtags;
     if (branchLabel) extraAttributes.branch = branchLabel;
+
+    if (itemType) extraAttributes.itemType = itemType;
+    if (portionSize) extraAttributes.portionSize = portionSize;
+    if (prepNotes) extraAttributes.prepNotes = prepNotes;
+    if (parsedAddOns.length > 0) extraAttributes.addOns = parsedAddOns;
+    if (availability) extraAttributes.availability = availability;
+    if (flavour) extraAttributes.flavour = flavour;
+    if (weightSize) extraAttributes.weightSize = weightSize;
+    if (batchNumber) extraAttributes.batchNumber = batchNumber;
+    if (expiryDate) extraAttributes.expiryDate = expiryDate;
+    if (variants) extraAttributes.variants = variants;
+    if (attributesCol) extraAttributes.attributesText = attributesCol;
+    if (moqText && Number.isFinite(parseNumericField(moqText))) {
+      extraAttributes.moq = Math.max(1, Math.floor(parseNumericField(moqText)));
+    }
+    if (wholesalePriceText && Number.isFinite(parseNumericField(wholesalePriceText))) {
+      extraAttributes.wholesalePrice = Math.max(0, parseNumericField(wholesalePriceText));
+    }
+
     for (const [k, v] of Object.entries(r)) {
       const trimmedKey = k.trim();
       if (!trimmedKey || trimmedKey.startsWith('__EMPTY')) continue;
@@ -236,8 +360,8 @@ export async function parseInventoryFile(
     const nameKey = name.trim().toLowerCase();
     let error: string | undefined;
     let pidConflict = false;
-    if (!name) error = `Row ${idx + 2}: Missing product name`;
-    else if (Number.isNaN(priceRaw) || priceRaw < 0) error = `Row ${idx + 2} (${name}): Invalid selling price / MRP`;
+    if (!name) error = `Row ${idx + 2}: Missing ${isFood ? 'item name' : 'product name'}`;
+    else if (Number.isNaN(priceRaw) || priceRaw < 0) error = `Row ${idx + 2} (${name}): Invalid selling price`;
     else if (productCode && seenPidsInFile.has(productCode)) {
       error = `Row ${idx + 2} (${name}): PID conflict — duplicate PID "${productCode}" inside file`;
       pidConflict = true;
@@ -265,7 +389,7 @@ export async function parseInventoryFile(
           error = `Row ${idx + 2} (${name}): PID conflict — PID "${productCode}" belongs to "${meta.name}" (SKU ${metaSku})`;
           pidConflict = true;
         } else if (!sku && meta.name.trim().toLowerCase() !== nameKey) {
-          error = `Row ${idx + 2} (${name}): PID conflict — PID "${productCode}" belongs to existing product "${meta.name}"`;
+          error = `Row ${idx + 2} (${name}): PID conflict — PID "${productCode}" belongs to existing item "${meta.name}"`;
           pidConflict = true;
         } else if (!sku && rowDesign && metaDesign && rowDesign !== metaDesign) {
           error = `Row ${idx + 2} (${name}): PID conflict — PID "${productCode}" belongs to "${meta.name}" (Design ${meta.designNo})`;
@@ -308,6 +432,7 @@ export async function parseInventoryFile(
       name,
       hsnCode,
       category,
+      subCategory: subCategory || undefined,
       price: Number.isNaN(priceRaw) ? 0 : priceRaw,
       mrp: Number.isNaN(mrpRaw) ? (Number.isNaN(priceRaw) ? 0 : priceRaw) : mrpRaw,
       cost: Number.isNaN(costRaw) ? 0 : costRaw,
@@ -319,6 +444,18 @@ export async function parseInventoryFile(
       color: color || undefined,
       size: size || undefined,
       brand: brand || undefined,
+      fabric: fabric || undefined,
+      designNo: designNo || undefined,
+      itemType,
+      portionSize: portionSize || undefined,
+      prepNotes: prepNotes || undefined,
+      addOns: normalizedAddOnsStr || undefined,
+      availability,
+      flavour: flavour || undefined,
+      weightSize: weightSize || undefined,
+      batchNumber: batchNumber || undefined,
+      expiryDate: expiryDate || undefined,
+      variants: variants || undefined,
       extraAttributes: Object.keys(extraAttributes).length > 0 ? extraAttributes : undefined,
       error,
       duplicate,
@@ -330,80 +467,202 @@ export async function parseInventoryFile(
   return { rows, errors };
 }
 
-export function downloadInventoryTemplate(options?: { inventoryEnabled?: boolean }) {
-  const inventoryEnabled = options?.inventoryEnabled !== false;
-  const baseRow: Record<string, string | number> = {
-    'Product Name': 'Sample Product Name',
-    PID: '',
-    'SKU (Optional)': '',
-    'Design No.': 'DSN-101',
-    Categories: 'General',
-    'Sub Categories': 'Featured',
-    Price: 500,
-    'Discount Price': 450,
-    Description: 'Short customer-friendly description',
-    'Item Included In The Package': '1 x Item',
-    'More Information': 'Optional details',
-    Size: 'Medium',
-    Color: 'Blue',
-    Hashtags: '#new #bestseller',
-  };
-  if (inventoryEnabled) {
-    baseRow['Opening Stock'] = 25;
-    baseRow.Unit = 'pcs';
-    baseRow['Purchase Price'] = 300;
-    baseRow['Minimum Stock Level'] = 5;
-    baseRow['GST Rate %'] = 5;
-    baseRow.Branch = 'Main Store';
-  }
-  const ws = XLSX.utils.json_to_sheet([baseRow]);
-  const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, inventoryEnabled ? 'Inventory' : 'Catalog');
-  XLSX.writeFile(
-    wb,
-    inventoryEnabled ? 'smartbill-inventory-template.xlsx' : 'smartbill-catalog-billing-only-template.xlsx'
-  );
+export async function parseInventoryFile(
+  file: File,
+  existingSkusOrOptions: Set<string> | ParseInventoryOptions
+): Promise<{ rows: ParsedProductRow[]; errors: string[] }> {
+  const buf = await file.arrayBuffer();
+  const wb = XLSX.read(buf, { type: 'array' });
+  return parseInventoryWorkbook(wb, existingSkusOrOptions);
 }
 
-export function exportInventoryExcel(products: Product[], options?: { inventoryEnabled?: boolean }) {
-  const inventoryEnabled = options?.inventoryEnabled !== false;
-  const ws = XLSX.utils.json_to_sheet(
-    products.map((p) => {
-      const attrs = (p.attributesJson ?? {}) as Record<string, unknown>;
-      const row: Record<string, string | number> = {
-        'Product Name': p.name,
-        PID: p.productCode || '',
-        'SKU (Optional)': p.sku || '',
-        'Design No.': String(attrs.designNo ?? ''),
-        Categories: p.category,
-        'Sub Categories': String(attrs.subCategory ?? ''),
-        Price: p.mrp ?? p.price,
-        'Discount Price': p.price,
-        Description: p.description || '',
-        'Item Included In The Package': String(attrs.itemsIncluded ?? ''),
-        'More Information': String(attrs.moreInfo ?? ''),
-        Size: p.size || '',
-        Color: p.color || '',
-        Hashtags: String(attrs.hashtags ?? ''),
-      };
-      if (inventoryEnabled) {
-        row['Opening Stock'] = p.stock;
-        row.Unit = p.unit;
-        row['Purchase Price'] = p.cost;
-        row['Minimum Stock Level'] = p.reorderLevel;
-        row['GST Rate %'] = p.gstRate;
-        row['Stock Value'] = p.stock * p.cost;
+export function buildInventoryTemplateWorkbook(options?: {
+  businessType?: string | null;
+  inventoryEnabled?: boolean;
+}): { wb: XLSX.WorkBook; filename: string; sheetName: string; headers: string[] } {
+  const businessType = options?.businessType ?? 'general_retail';
+  const inventoryEnabled = options?.inventoryEnabled === true;
+  const schema = getIndustryExcelSchema(businessType);
+  const columns = getTemplateColumns(businessType, inventoryEnabled);
+  const headers = columns.map((c) => c.header);
+
+  const sampleRows = schema.sampleRows.map((baseRow, idx) => {
+    const out: Record<string, string | number> = {};
+    for (const col of columns) {
+      if (Object.prototype.hasOwnProperty.call(baseRow, col.header)) {
+        out[col.header] = baseRow[col.header];
+      } else if (col.key === 'stock') {
+        out[col.header] = 20 + idx * 5;
+      } else if (col.key === 'unit') {
+        out[col.header] =
+          businessType === 'restaurant' ? 'Plate' : businessType === 'wholesale' ? 'box' : 'pcs';
+      } else if (col.key === 'cost') {
+        const priceVal = Number(baseRow['Selling Price'] ?? baseRow.Price ?? 100);
+        out[col.header] = Math.round(priceVal * 0.6);
+      } else {
+        out[col.header] = col.sample;
       }
-      row['QR Code'] = p.qr?.qrCodeValue || '';
-      return row;
-    })
-  );
+    }
+    return out;
+  });
+
+  const ws = XLSX.utils.json_to_sheet(sampleRows, { header: headers });
   const wb = XLSX.utils.book_new();
-  XLSX.utils.book_append_sheet(wb, ws, inventoryEnabled ? 'Inventory' : 'Catalog');
-  XLSX.writeFile(
-    wb,
-    `smartbill-${inventoryEnabled ? 'inventory' : 'catalog'}-${new Date().toISOString().slice(0, 10)}.xlsx`
-  );
+  XLSX.utils.book_append_sheet(wb, ws, schema.sheetName);
+  const filename = getTemplateFilename(businessType, inventoryEnabled);
+  return { wb, filename, sheetName: schema.sheetName, headers };
+}
+
+export function downloadInventoryTemplate(options?: {
+  businessType?: string | null;
+  inventoryEnabled?: boolean;
+}) {
+  const { wb, filename } = buildInventoryTemplateWorkbook(options);
+  XLSX.writeFile(wb, filename);
+}
+
+export function buildInventoryExportWorkbook(
+  products: Product[],
+  options?: { businessType?: string | null; inventoryEnabled?: boolean }
+): { wb: XLSX.WorkBook; filename: string; headers: string[] } {
+  const businessType = options?.businessType ?? 'general_retail';
+  const inventoryEnabled = options?.inventoryEnabled === true;
+  const schema = getIndustryExcelSchema(businessType);
+  const columns = getTemplateColumns(businessType, inventoryEnabled);
+
+  const hasPidCol = columns.some((c) => c.key === 'productCode');
+  const exportCols = [
+    ...(hasPidCol ? [] : [{ key: 'productCode', header: 'PID' }]),
+    ...columns.map((c) => ({ key: c.key, header: c.header })),
+    ...(inventoryEnabled ? [{ key: 'stockValue', header: 'Stock Value' }] : []),
+    { key: 'qrCode', header: 'QR Code' },
+  ];
+
+  const mappedRows = products.map((p) => {
+    const attrs = (p.attributesJson ?? {}) as Record<string, unknown>;
+    const row: Record<string, string | number> = {};
+    for (const col of exportCols) {
+      switch (col.key) {
+        case 'productCode':
+          row[col.header] = p.productCode || '';
+          break;
+        case 'sku':
+          row[col.header] = p.sku || '';
+          break;
+        case 'name':
+          row[col.header] = p.name;
+          break;
+        case 'category':
+          row[col.header] = p.category || '';
+          break;
+        case 'subCategory':
+          row[col.header] = String(attrs.subCategory ?? '');
+          break;
+        case 'price':
+          row[col.header] = p.price;
+          break;
+        case 'mrp':
+          row[col.header] = p.mrp ?? p.price;
+          break;
+        case 'description':
+          row[col.header] = p.description || '';
+          break;
+        case 'itemType':
+          row[col.header] = String(attrs.itemType ?? (businessType === 'restaurant' ? 'Veg' : ''));
+          break;
+        case 'portionSize':
+          row[col.header] = String(attrs.portionSize ?? '');
+          break;
+        case 'prepNotes':
+          row[col.header] = String(attrs.prepNotes ?? '');
+          break;
+        case 'addOns':
+          row[col.header] = formatAddOnsString(attrs.addOns);
+          break;
+        case 'availability':
+          row[col.header] = String(attrs.availability ?? 'Available');
+          break;
+        case 'flavour':
+          row[col.header] = String(attrs.flavour ?? '');
+          break;
+        case 'weightSize':
+          row[col.header] = String(attrs.weightSize ?? '');
+          break;
+        case 'designNo':
+          row[col.header] = String(attrs.designNo ?? '');
+          break;
+        case 'size':
+          row[col.header] = p.size || '';
+          break;
+        case 'color':
+          row[col.header] = p.color || '';
+          break;
+        case 'fabric':
+          row[col.header] = String(attrs.fabric ?? (p as unknown as { fabric?: string }).fabric ?? '');
+          break;
+        case 'batchNumber':
+          row[col.header] = String(attrs.batchNumber ?? '');
+          break;
+        case 'expiryDate':
+          row[col.header] = String(attrs.expiryDate ?? '');
+          break;
+        case 'variants':
+          row[col.header] = String(attrs.variants ?? '');
+          break;
+        case 'attributes':
+          row[col.header] = String(attrs.attributesText ?? '');
+          break;
+        case 'moq':
+          row[col.header] = attrs.moq !== undefined ? Number(attrs.moq) : '';
+          break;
+        case 'wholesalePrice':
+          row[col.header] = attrs.wholesalePrice !== undefined ? Number(attrs.wholesalePrice) : '';
+          break;
+        case 'stock':
+          row[col.header] = p.stock;
+          break;
+        case 'unit':
+          row[col.header] = p.unit;
+          break;
+        case 'cost':
+          row[col.header] = p.cost;
+          break;
+        case 'reorderLevel':
+          row[col.header] = p.reorderLevel;
+          break;
+        case 'gstRate':
+          row[col.header] = p.gstRate;
+          break;
+        case 'branch':
+          row[col.header] = String(attrs.branch ?? '');
+          break;
+        case 'stockValue':
+          row[col.header] = p.stock * p.cost;
+          break;
+        case 'qrCode':
+          row[col.header] = p.qr?.qrCodeValue || '';
+          break;
+        default:
+          row[col.header] = '';
+      }
+    }
+    return row;
+  });
+
+  const headers = exportCols.map((c) => c.header);
+  const ws = XLSX.utils.json_to_sheet(mappedRows, { header: headers });
+  const wb = XLSX.utils.book_new();
+  XLSX.utils.book_append_sheet(wb, ws, schema.sheetName);
+  const filename = `${schema.exportPrefix}_${new Date().toISOString().slice(0, 10)}.xlsx`;
+  return { wb, filename, headers };
+}
+
+export function exportInventoryExcel(
+  products: Product[],
+  options?: { businessType?: string | null; inventoryEnabled?: boolean }
+) {
+  const { wb, filename } = buildInventoryExportWorkbook(products, options);
+  XLSX.writeFile(wb, filename);
 }
 
 export function exportInvoicesExcel(invoices: Invoice[]) {

@@ -13,6 +13,8 @@ interface InvoiceModalProps {
 }
 
 export function InvoiceModal({ invoice, settings, onClose, onMarkPaid, onShare }: InvoiceModalProps) {
+  const isFood = settings.businessType === 'restaurant' || settings.businessType === 'bakery';
+  const showHsnCol = !isFood || invoice.items.some((it) => Boolean(it.hsnCode));
   const isInter = invoice.taxType === 'INTER';
   const cgst = invoice.cgstAmount && invoice.cgstAmount > 0 ? invoice.cgstAmount : invoice.gstAmount / 2;
   const sgst = invoice.sgstAmount && invoice.sgstAmount > 0 ? invoice.sgstAmount : invoice.gstAmount - cgst;
@@ -30,10 +32,16 @@ export function InvoiceModal({ invoice, settings, onClose, onMarkPaid, onShare }
         <div className="flex flex-wrap items-center justify-between gap-2 px-5 py-3.5 border-b border-slate-200 dark:border-slate-800 print:hidden">
           <div>
             <h2 className="font-headline text-base font-semibold text-slate-900 dark:text-white">
-              Tax Invoice Preview
+              {settings.businessType === 'restaurant'
+                ? 'Restaurant Bill Preview'
+                : settings.businessType === 'bakery'
+                ? 'Bakery Bill Preview'
+                : 'Tax Invoice Preview'}
             </h2>
             <p className="text-xs text-slate-500 font-mono">
               {invoice.invoiceNumber} · {invoice.date} {invoice.time}
+              {invoice.orderType ? ` · ${invoice.orderType}` : ''}
+              {invoice.tableNumber ? ` (Table ${invoice.tableNumber})` : ''}
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-1.5">
@@ -149,7 +157,7 @@ export function InvoiceModal({ invoice, settings, onClose, onMarkPaid, onShare }
               <thead className="bg-slate-50 dark:bg-slate-800/50 border-b border-slate-200 dark:border-slate-800">
                 <tr>
                   <th className="px-3.5 py-2.5 font-medium text-slate-500">Item</th>
-                  <th className="px-3 py-2.5 font-medium text-slate-500">HSN</th>
+                  {showHsnCol && <th className="px-3 py-2.5 font-medium text-slate-500">HSN</th>}
                   <th className="px-3 py-2.5 font-medium text-slate-500 text-right">Qty</th>
                   <th className="px-3 py-2.5 font-medium text-slate-500 text-right">Rate</th>
                   <th className="px-3 py-2.5 font-medium text-slate-500 text-right">GST</th>
@@ -159,19 +167,31 @@ export function InvoiceModal({ invoice, settings, onClose, onMarkPaid, onShare }
               <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
                 {invoice.items.map((item, idx) => {
                   const lineNet = item.lineTotal ?? item.price * item.qty * (1 - item.discountPct / 100);
+                  const mods = Array.isArray(item.modifiersJson) ? item.modifiersJson : [];
                   return (
                     <tr key={`${item.productId}-${idx}`}>
                       <td className="px-3.5 py-2.5">
                         <div className="font-medium text-slate-900 dark:text-white">{item.name}</div>
+                        {mods.length > 0 && (
+                          <div className="text-[11px] text-emerald-700 dark:text-emerald-400">
+                            + {mods.map((m) => {
+                              const label = m.option ?? m.optionLabel ?? m.name;
+                              const p = Number(m.price ?? m.priceDelta ?? 0);
+                              return p > 0 ? `${label} (₹${p})` : label;
+                            }).join(', ')}
+                          </div>
+                        )}
                         <div className="font-mono text-[11px] text-slate-400">
-                          {item.productCode ? `${item.productCode} · ` : ''}
-                          {item.sku}
+                          {item.productCode ? `${item.productCode}` : ''}
+                          {!isFood && item.sku ? ` · ${item.sku}` : ''}
                           {item.weightQty && item.weightQty !== 1 ? ` · ${item.weightQty} ${item.unit || ''}` : ''}
                         </div>
                       </td>
-                      <td className="px-3 py-2.5 font-mono text-[11px] text-slate-400">
-                        {item.hsnCode || '-'}
-                      </td>
+                      {showHsnCol && (
+                        <td className="px-3 py-2.5 font-mono text-[11px] text-slate-400">
+                          {item.hsnCode || '-'}
+                        </td>
+                      )}
                       <td className="px-3 py-2.5 text-right tabular-nums">{item.qty}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{formatINR(item.price, 2)}</td>
                       <td className="px-3 py-2.5 text-right tabular-nums">{item.gstRate}%</td>

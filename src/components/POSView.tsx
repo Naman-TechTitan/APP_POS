@@ -39,6 +39,14 @@ import { getAllProductMedia } from '../utils/productMedia';
 import { LastScannedItem, QRScannerModal } from './QRScannerModal';
 import { EmptyState, ProductThumbnail } from './ui/Primitives';
 import { getBusinessTypeDefinition } from '../config/businessConfig';
+import {
+  isFoodServiceType,
+  isRestaurantType,
+  normalizeAvailability,
+  normalizeItemType,
+  parseAddOnsString,
+  type ParsedAddOnOption,
+} from '../config/industrySchemas';
 
 const DEFAULT_SHORTCUTS: PosShortcutConfig = {
   focusSearch: 'F2',
@@ -194,6 +202,8 @@ export function POSView({
   // In Billing Only mode, bypass all stock validations and hide stock counts cleanly.
   const allowOversell = rawAllowOversell || !inventoryEnabled;
   const bizDef = getBusinessTypeDefinition(businessType);
+  const isRestaurant = isRestaurantType(businessType);
+  const isFoodService = isFoodServiceType(businessType);
   const [query, setQuery] = useState('');
   const [searchOpen, setSearchOpen] = useState(false);
   const [highlightIdx, setHighlightIdx] = useState(0);
@@ -201,6 +211,8 @@ export function POSView({
   const [productSearchLoading, setProductSearchLoading] = useState(false);
   const [productSearchError, setProductSearchError] = useState<string | null>(null);
   const [pickerProduct, setPickerProduct] = useState<CatalogRichProduct | null>(null);
+  const [addOnPickerProduct, setAddOnPickerProduct] = useState<CatalogRichProduct | null>(null);
+  const [selectedAddOns, setSelectedAddOns] = useState<ParsedAddOnOption[]>([]);
   const [orderType, setOrderType] = useState<OrderType>(bizDef.defaultOrderType);
   const [tableNumber, setTableNumber] = useState('');
   const orderTypeUserPickedRef = useRef(false);
@@ -210,10 +222,10 @@ export function POSView({
     supportsVariants: boolean;
     supportsBatches: boolean;
   }>({
-    supportsRestaurantMenu: false,
-    supportsWholesaleSlabs: false,
-    supportsVariants: false,
-    supportsBatches: false,
+    supportsRestaurantMenu: isFoodService,
+    supportsWholesaleSlabs: businessType === 'wholesale',
+    supportsVariants: businessType === 'clothing' || businessType === 'ecommerce',
+    supportsBatches: businessType === 'grocery',
   });
   const [category, setCategory] = useState('All');
   const [showCatalogGrid, setShowCatalogGrid] = useState(true);
@@ -317,15 +329,15 @@ export function POSView({
         const caps = json?.capabilities ?? {};
         const mode = String(caps.posMode ?? '');
         setIndustryCaps({
-          supportsRestaurantMenu: Boolean(caps.supportsRestaurantMenu || mode === 'restaurant'),
-          supportsWholesaleSlabs: Boolean(caps.supportsWholesaleSlabs || mode === 'wholesale'),
+          supportsRestaurantMenu: Boolean(isFoodService || caps.supportsRestaurantMenu || mode === 'restaurant'),
+          supportsWholesaleSlabs: Boolean(businessType === 'wholesale' || caps.supportsWholesaleSlabs || mode === 'wholesale'),
           supportsVariants: Boolean(caps.supportsVariants),
           supportsBatches: Boolean(caps.supportsBatches || caps.supportsExpiry),
         });
         if (!orderTypeUserPickedRef.current) {
-          if (mode === 'restaurant') setOrderType('Dine-in');
-          else if (mode === 'wholesale') setOrderType('Wholesale');
-          else setOrderType('Retail');
+          if (isRestaurant || mode === 'restaurant') setOrderType(bizDef.defaultOrderType);
+          else if (businessType === 'wholesale' || mode === 'wholesale') setOrderType('Wholesale');
+          else setOrderType(bizDef.defaultOrderType);
         }
       } catch {
         // non-blocking
@@ -409,7 +421,7 @@ export function POSView({
           deliveryEnabled,
           deliveryCost,
           taxType,
-          orderType: isValidOrderType(orderType) ? orderType : 'Retail',
+          orderType: isValidOrderType(orderType) ? orderType : bizDef.defaultOrderType,
           tableNumber,
         })
       );
@@ -645,7 +657,20 @@ export function POSView({
   );
 
   const addToCart = useCallback(
-    (product: CatalogRichProduct, variant?: CatalogVariantLite, batch?: CatalogBatchLite): boolean => {
+    (
+      product: CatalogRichProduct,
+      variant?: CatalogVariantLite,
+      batch?: CatalogBatchLite,
+      chosenAddOns?: ParsedAddOnOption[]
+    ): boolean => {
+      const attrs = (product.attributesJson ?? {}) as Record<string, unknown>;
+      if (isRestaurant && normalizeAvailability(attrs.availability) === 'Unavailable') {
+        const msg = `${product.name} is currently unavailable.`;
+        setError(msg);
+        setScanError(msg);
+        return false;
+      }
+
       const liveStock = variant
         ? variant.stock
         : batch
@@ -657,6 +682,13 @@ export function POSView({
         setScanError(msg);
         return false;
       }
+
+      const addOns = Array.isArray(chosenAddOns) ? chosenAddOns : [];
+      const addOnKey = addOns
+        .map((a) => a.name.trim().toLowerCase())
+        .sort()
+        .join('|');
+      const addOnTotal = addOns.reduce((sum, a) => sum + (Number(a.price) || 0), 0);
 
       const slabs = product.wholesaleSlabs ?? product.wholesaleSlabsJson;
       const basePrice = variant && variant.price > 0
@@ -672,7 +704,11 @@ export function POSView({
               (i) =>
                 i.productId === product.id &&
                 (i.variantId ?? null) === (variant?.id ?? null) &&
-                (i.batchNumber ?? '') === (batch?.batchNumber ?? '')
+                (i.batchNumber ?? '') === (batch?.batchNumber ?? '') &&
+                (i.customAddOns ?? [])
+                  .map((a) => a.name.trim().toLowerCase())
+                  .sort()
+                  .join('|') === addOnKey
             )
           : undefined;
         if (existing) {
@@ -681,7 +717,10 @@ export function POSView({
             blocked = true;
             return prev;
           }
-          const nextPrice = !variant && !batch ? resolveSlabPrice(basePrice, slabs, nextQty) : existing.price;
+          const nextPrice =
+            !variant && !batch && addOns.length === 0
+              ? resolveSlabPrice(basePrice, slabs, nextQty)
+              : existing.price;
           return prev.map((i) =>
             i.lineKey === existing.lineKey
               ? { ...i, qty: nextQty, price: nextPrice, availableStock: liveStock }
@@ -693,9 +732,9 @@ export function POSView({
           blocked = true;
           return prev;
         }
-        const lineKey = `${product.id}-${variant?.id ?? 'base'}-${batch?.batchNumber ?? 'nb'}-${lineSeqRef.current++}`;
+        const lineKey = `${product.id}-${variant?.id ?? 'base'}-${batch?.batchNumber ?? 'nb'}-${addOnKey || 'na'}-${lineSeqRef.current++}`;
         const mrpVal = product.mrp && product.mrp > 0 ? product.mrp : basePrice;
-        const unitPrice = !variant && !batch ? resolveSlabPrice(basePrice, slabs, 1) : basePrice;
+        const unitPrice = (!variant && !batch ? resolveSlabPrice(basePrice, slabs, 1) : basePrice) + addOnTotal;
         return [
           ...prev,
           {
@@ -706,7 +745,7 @@ export function POSView({
             sku: variant?.sku || product.sku,
             hsnCode: product.hsnCode,
             imageUrl: product.imageUrl || mediaMap[String(product.id)]?.imageUrl || '',
-            unit: product.unit || 'Unit',
+            unit: product.unit || (isRestaurant ? 'Plate' : 'pcs'),
             weightQty: 1,
             availableStock: liveStock,
             qty: 1,
@@ -717,6 +756,7 @@ export function POSView({
             variantId: variant?.id ?? null,
             variantLabel: variant?.label,
             batchNumber: batch?.batchNumber,
+            customAddOns: addOns.length > 0 ? addOns : undefined,
           },
         ];
       });
@@ -731,15 +771,27 @@ export function POSView({
       setScanError(null);
       return true;
     },
-    [allowOversell, getProductStock, mediaMap, separateLineMode, totalQtyInCartForProduct]
+    [allowOversell, getProductStock, mediaMap, separateLineMode, totalQtyInCartForProduct, isRestaurant]
   );
 
   const selectProductOrPick = useCallback(
     (product: CatalogRichProduct) => {
+      const attrs = (product.attributesJson ?? {}) as Record<string, unknown>;
+      if (isRestaurant && normalizeAvailability(attrs.availability) === 'Unavailable') {
+        setError(`${product.name} is currently unavailable.`);
+        return;
+      }
       const hasVar = Array.isArray(product.variants) && product.variants.length > 0;
       const hasBat = Array.isArray(product.batches) && product.batches.length > 0;
       if (hasVar || hasBat) {
         setPickerProduct(product);
+        setSearchOpen(false);
+        return;
+      }
+      const itemAddOns = isFoodService ? parseAddOnsString(attrs.addOns) : [];
+      if (itemAddOns.length > 0) {
+        setSelectedAddOns([]);
+        setAddOnPickerProduct(product);
         setSearchOpen(false);
         return;
       }
@@ -748,7 +800,7 @@ export function POSView({
       setSearchOpen(false);
       setHighlightIdx(0);
     },
-    [addToCart]
+    [addToCart, isFoodService, isRestaurant]
   );
 
   const updateLineQty = (lineKey: string, nextQty: number) => {
@@ -1082,7 +1134,7 @@ export function POSView({
         deliveryCost: totals.deliveryCost,
         reference: reference.trim() || undefined,
         splitPayments: cleanedSplits,
-        orderType: isValidOrderType(orderType) ? orderType : 'Retail',
+        orderType: isValidOrderType(orderType) ? orderType : bizDef.defaultOrderType,
         tableNumber: orderType === 'Dine-in' ? tableNumber.trim() || undefined : undefined,
         items: cart,
         estimatedTotal: totals.grandTotal,
@@ -1233,10 +1285,14 @@ export function POSView({
       <div className="flex items-center justify-between gap-2">
         <div className="min-w-0">
           <h1 className="font-headline text-lg sm:text-xl font-bold tracking-tight text-slate-900 dark:text-white truncate leading-tight">
-            New Sale / POS
+            {isRestaurant ? 'New Bill / Menu Order' : isFoodService ? 'New Bakery Bill' : 'New Sale / POS'}
           </h1>
           <p className="text-xs text-slate-500 dark:text-slate-400 truncate hidden sm:block">
-            Search, scan QR or barcode, and generate GST bills.
+            {isRestaurant
+              ? 'Select dishes, optional add-ons, Dine-in / Takeaway / Delivery & share on WhatsApp.'
+              : isFoodService
+              ? 'Pick bakery items, add optional customer details & generate bills quickly.'
+              : 'Search, scan QR or barcode, and generate GST bills.'}
           </p>
         </div>
 
@@ -1448,7 +1504,7 @@ export function POSView({
                 onClick={() => setShowCatalogGrid((v) => !v)}
                 className="inline-flex items-center gap-2 text-xs font-semibold text-slate-800 dark:text-slate-200 cursor-pointer"
               >
-                <span>Products ({filteredCatalog.length})</span>
+                <span>{isFoodService ? 'Menu Items' : 'Products'} ({filteredCatalog.length})</span>
                 {showCatalogGrid ? (
                   <ChevronUp className="w-3.5 h-3.5 text-slate-400" />
                 ) : (
@@ -1526,14 +1582,22 @@ export function POSView({
                 ) : catalogLayout === 'grid' ? (
                   <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2 max-h-[480px] overflow-y-auto pr-0.5">
                     {filteredCatalog.map((product) => {
-                      const out = !allowOversell && product.stock <= 0;
+                      const attrs = (product.attributesJson ?? {}) as Record<string, unknown>;
+                      const unavailable = isRestaurant && normalizeAvailability(attrs.availability) === 'Unavailable';
+                      const itemTypeVal = isRestaurant ? normalizeItemType(attrs.itemType) : null;
+                      const itemAddOns = isFoodService ? parseAddOnsString(attrs.addOns) : [];
+                      const out = unavailable || (!allowOversell && product.stock <= 0);
                       const inCart = cartQtyMap.get(product.id) ?? 0;
+                      const dotBorder =
+                        itemTypeVal === 'Non-Veg' ? 'border-red-600' : itemTypeVal === 'Egg' ? 'border-amber-500' : itemTypeVal === 'Other' ? 'border-slate-400' : 'border-emerald-600';
+                      const dotFill =
+                        itemTypeVal === 'Non-Veg' ? 'bg-red-600' : itemTypeVal === 'Egg' ? 'bg-amber-500' : itemTypeVal === 'Other' ? 'bg-slate-400' : 'bg-emerald-600';
                       return (
                         <button
                           key={product.id}
                           type="button"
                           disabled={out}
-                          onClick={() => addToCart(product)}
+                          onClick={() => selectProductOrPick(product)}
                           className={`text-left p-2 rounded-lg border flex flex-col gap-1.5 transition-colors ${
                             out
                               ? 'opacity-50 cursor-not-allowed bg-slate-50 dark:bg-slate-900 border-slate-200 dark:border-slate-800'
@@ -1552,6 +1616,8 @@ export function POSView({
                               <span className="inline-flex items-center justify-center min-w-[22px] h-5 px-1.5 rounded-full bg-blue-600 text-white text-[11px] font-bold tabular-nums shrink-0">
                                 {inCart}
                               </span>
+                            ) : unavailable ? (
+                              <span className="text-[10px] font-medium text-slate-400 shrink-0">Unavail.</span>
                             ) : inventoryEnabled ? (
                               <span
                                 className={`text-[11px] font-medium tabular-nums shrink-0 ${
@@ -1564,12 +1630,29 @@ export function POSView({
                               >
                                 {product.stock <= 0 ? 'Out' : product.stock}
                               </span>
+                            ) : itemTypeVal ? (
+                              <span
+                                title={itemTypeVal}
+                                className={`inline-flex items-center justify-center w-3.5 h-3.5 rounded-[2px] border shrink-0 mt-0.5 ${dotBorder}`}
+                              >
+                                <span className={`w-1.5 h-1.5 rounded-full ${dotFill}`} />
+                              </span>
                             ) : null}
                           </div>
                           <div className="min-w-0">
                             <div className="text-xs font-semibold text-slate-900 dark:text-slate-100 truncate">
                               {product.name}
                             </div>
+                            {(attrs.portionSize || itemAddOns.length > 0) && isFoodService && (
+                              <div className="text-[10px] text-slate-400 truncate">
+                                {[
+                                  attrs.portionSize ? String(attrs.portionSize) : '',
+                                  itemAddOns.length > 0 ? `+${itemAddOns.length} add-on` : '',
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                              </div>
+                            )}
                             <div className="font-mono text-xs font-bold text-blue-600 dark:text-blue-400 tabular-nums mt-0.5">
                               {formatINR(product.price)}
                             </div>
@@ -1581,14 +1664,17 @@ export function POSView({
                 ) : (
                   <div className="divide-y divide-slate-100 dark:divide-slate-800/80 max-h-[420px] overflow-y-auto -mx-3 px-3">
                     {filteredCatalog.map((product) => {
-                      const out = !allowOversell && product.stock <= 0;
+                      const attrs = (product.attributesJson ?? {}) as Record<string, unknown>;
+                      const unavailable = isRestaurant && normalizeAvailability(attrs.availability) === 'Unavailable';
+                      const out = unavailable || (!allowOversell && product.stock <= 0);
                       const inCart = cartQtyMap.get(product.id) ?? 0;
+                      const itemAddOns = isFoodService ? parseAddOnsString(attrs.addOns) : [];
                       return (
                         <button
                           key={product.id}
                           type="button"
                           disabled={out}
-                          onClick={() => addToCart(product)}
+                          onClick={() => selectProductOrPick(product)}
                           className={`w-full py-2.5 flex items-center justify-between gap-3 text-left transition-colors ${
                             out ? 'opacity-50 cursor-not-allowed' : 'cursor-pointer hover:bg-slate-50 dark:hover:bg-slate-800/40'
                           }`}
@@ -1610,6 +1696,7 @@ export function POSView({
                                   : product.category
                                   ? ` · ${product.category}`
                                   : ''}
+                                {itemAddOns.length > 0 ? ` · +${itemAddOns.length} add-on` : ''}
                               </div>
                             </div>
                           </div>
@@ -1939,6 +2026,11 @@ export function POSView({
                                 </span>
                               ) : null}
                             </div>
+                            {Array.isArray(item.customAddOns) && item.customAddOns.length > 0 && (
+                              <div className="text-[10px] text-emerald-700 dark:text-emerald-400 truncate">
+                                + {item.customAddOns.map((a) => (a.price > 0 ? `${a.name} (₹${a.price})` : a.name)).join(', ')}
+                              </div>
+                            )}
                             <div className="text-[11px] text-slate-400 font-mono tabular-nums">
                               {formatINR(item.price)} · GST {item.gstRate}%
                               {item.batchNumber ? ` · Batch ${item.batchNumber}` : ''}
@@ -2788,6 +2880,96 @@ export function POSView({
             >
               Add base product ({formatINR(pickerProduct.price)})
             </button>
+          </div>
+        </div>
+      )}
+      {/* Restaurant Menu Add-on Picker Modal */}
+      {addOnPickerProduct && (
+        <div
+          className="fixed inset-0 z-[75] flex items-center justify-center bg-slate-950/45 backdrop-blur-[2px] p-4 animate-sb-fade"
+          onMouseDown={(e) => {
+            if (e.target === e.currentTarget) setAddOnPickerProduct(null);
+          }}
+        >
+          <div className="bg-white dark:bg-[#111827] border border-slate-200 dark:border-slate-800 rounded-2xl shadow-2xl w-full max-w-sm p-4 space-y-3 animate-sb-modal">
+            <div className="flex items-center justify-between gap-2">
+              <div className="min-w-0">
+                <h3 className="font-headline text-sm font-semibold text-slate-900 dark:text-white truncate">
+                  {addOnPickerProduct.name}
+                </h3>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Base price: {formatINR(addOnPickerProduct.price)} · Optional add-ons
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setAddOnPickerProduct(null)}
+                className="p-1.5 rounded-lg text-slate-400 hover:bg-slate-100 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                <X className="w-4 h-4" />
+              </button>
+            </div>
+            <div className="divide-y divide-slate-100 dark:divide-slate-800 border border-slate-200 dark:border-slate-800 rounded-lg max-h-56 overflow-y-auto">
+              {parseAddOnsString((addOnPickerProduct.attributesJson as Record<string, unknown> | undefined)?.addOns).map(
+                (opt) => {
+                  const checked = selectedAddOns.some((a) => a.name.toLowerCase() === opt.name.toLowerCase());
+                  return (
+                    <label
+                      key={opt.name}
+                      className="flex items-center justify-between px-3 py-2.5 text-xs hover:bg-slate-50 dark:hover:bg-slate-800/40 cursor-pointer"
+                    >
+                      <span className="flex items-center gap-2">
+                        <input
+                          type="checkbox"
+                          checked={checked}
+                          onChange={() =>
+                            setSelectedAddOns((prev) =>
+                              checked
+                                ? prev.filter((a) => a.name.toLowerCase() !== opt.name.toLowerCase())
+                                : [...prev, opt]
+                            )
+                          }
+                          className="rounded border-slate-300 text-blue-600"
+                        />
+                        <span className="font-medium text-slate-800 dark:text-slate-100">{opt.name}</span>
+                      </span>
+                      <span className="font-mono font-semibold text-emerald-700 dark:text-emerald-400">
+                        {opt.price > 0 ? `+${formatINR(opt.price)}` : 'Free'}
+                      </span>
+                    </label>
+                  );
+                }
+              )}
+            </div>
+            <div className="flex gap-2">
+              <button
+                type="button"
+                onClick={() => {
+                  addToCart(addOnPickerProduct, undefined, undefined, []);
+                  setAddOnPickerProduct(null);
+                  setSelectedAddOns([]);
+                  setQuery('');
+                }}
+                className="flex-1 h-9 rounded-lg border border-slate-200 dark:border-slate-700 text-xs font-medium hover:bg-slate-50 dark:hover:bg-slate-800 cursor-pointer"
+              >
+                Skip add-ons
+              </button>
+              <button
+                type="button"
+                onClick={() => {
+                  addToCart(addOnPickerProduct, undefined, undefined, selectedAddOns);
+                  setAddOnPickerProduct(null);
+                  setSelectedAddOns([]);
+                  setQuery('');
+                }}
+                className="flex-1 h-9 rounded-lg bg-[#0F172A] dark:bg-blue-600 text-white text-xs font-semibold hover:bg-slate-800 dark:hover:bg-blue-500 cursor-pointer"
+              >
+                Add ·{' '}
+                {formatINR(
+                  addOnPickerProduct.price + selectedAddOns.reduce((s, a) => s + (Number(a.price) || 0), 0)
+                )}
+              </button>
+            </div>
           </div>
         </div>
       )}
